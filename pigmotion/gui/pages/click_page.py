@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QProgressBar, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -23,25 +24,46 @@ UNDO_INVALIDATING = ("start", "end", "length", "videos", "info")   # change whic
 
 
 class ClickCanvas(ImageView):
-    """Crosshair cursor; left-click places, dragging the current point moves it."""
+    """Crosshair cursor. A quick left click places; pressing on the current point drags it;
+    pressing elsewhere and holding past HOLD_MS starts hold-to-track (holdStarted/holdEnded/holdCancelled)."""
     placed = Signal(QPointF)
     moved = Signal(QPointF)
+    holdStarted = Signal(QPointF)
+    holdEnded = Signal()
+    holdCancelled = Signal()
+    HOLD_MS = 250
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.point: QPointF | None = None
         self.ghost: QPointF | None = None
+        self.tracking = ""                  # caption-strip badge text while a hold-run is active
         self._drag = False
+        self._press: QPointF | None = None  # pending quick click (until release or hold timeout)
+        self._holding = False
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(self.HOLD_MS)
+        self._hold_timer.timeout.connect(self._hold_timeout)
         self.setCursor(Qt.CrossCursor)
 
     def default_cursor(self):
         return Qt.CrossCursor
+
+    @property
+    def holding(self) -> bool:
+        return self._holding
 
     def _near_point(self, p: QPointF) -> bool:
         if self.point is None:
             return False
         a, b = self.to_widget(p), self.to_widget(self.point)
         return math.hypot(a.x() - b.x(), a.y() - b.y()) <= HIT_PX
+
+    def cursor_image_pos(self) -> QPointF | None:
+        """Cursor in image coords, or None when it is outside the image (or over the caption strip)."""
+        m = self.mouse_img
+        return m if m is not None and self.in_image(m) else None
 
     def on_press(self, p, e) -> None:
         if e.button() != Qt.LeftButton or self._pix is None:   # B11: never record without a picture
@@ -50,20 +72,66 @@ class ClickCanvas(ImageView):
             self._drag = True
             self.setCursor(Qt.ClosedHandCursor)
         elif self.in_image(p):
-            self.placed.emit(p)
+            self._press = QPointF(p)
+            self.mouse_img = QPointF(p)
+            self._hold_timer.start()
+
+    def _hold_timeout(self) -> None:
+        if self._press is not None:
+            p, self._press = self._press, None
+            self._holding = True
+            self.holdStarted.emit(p)
 
     def on_move(self, p, e) -> None:
         if self._drag:
             self.point = self.clamp_point(p)
-        elif not self._space:
+        elif not self._space and not self._holding:
             self.setCursor(Qt.OpenHandCursor if self._near_point(p) else Qt.CrossCursor)
         self.update()
 
     def on_release(self, p, e) -> None:
+        if e.button() != Qt.LeftButton:
+            return
         if self._drag:
             self._drag = False
             self.setCursor(Qt.CrossCursor)
             self.moved.emit(self.point)
+        elif self._press is not None:          # released before HOLD_MS: an ordinary click
+            self._hold_timer.stop()
+            p0, self._press = self._press, None
+            self.placed.emit(p0)
+        elif self._holding:
+            self._holding = False
+            self.holdEnded.emit()
+
+    def keyPressEvent(self, e) -> None:
+        if e.key() == Qt.Key_Escape and (self._holding or self._press is not None):
+            self._hold_timer.stop()
+            self._press = None
+            if self._holding:
+                self._holding = False
+                self.holdCancelled.emit()
+            return
+        super().keyPressEvent(e)
+
+    def strip_reserve(self) -> float:
+        return QFontMetricsF(theme.ui_font(12, bold=True)).horizontalAdvance(self.tracking) + 40 if self.tracking else 0.0
+
+    def paintEvent(self, e) -> None:
+        super().paintEvent(e)
+        if self.tracking:                       # "● tracking N fps" badge in the caption strip
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            f = theme.ui_font(12, bold=True)
+            tw = QFontMetricsF(f).horizontalAdvance(self.tracking)
+            r = QRectF(self._tools.x() - tw - 34, (self.STRIP - 22) / 2, tw + 24, 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(200, 30, 30, 230))
+            p.drawRoundedRect(r, 11, 11)
+            p.setPen(QColor("white"))
+            p.setFont(f)
+            p.drawText(r, Qt.AlignCenter, self.tracking)
+            p.end()
 
     def paint_overlay(self, p: QPainter) -> None:
         if self.ghost is not None:
@@ -87,8 +155,8 @@ class ClickCanvas(ImageView):
 
 class ClickPage(Page):
     stage = Stage.CLICK
-    instruction_text = ("Click the feature's centre of mass; the next required frame follows. "
-                        "Drag a point to adjust; ⌘/Ctrl+Z undoes.")
+    instruction_text = ("Click the feature's centre of mass (the next frame follows), or press and hold to track it "
+                        "while frames advance. Drag a point to adjust; ⌘/Ctrl+Z undoes.")
 
     def __init__(self, ctrl, parent=None):
         super().__init__(ctrl, parent)
@@ -113,7 +181,16 @@ class ClickPage(Page):
         self.canvas = ClickCanvas()
         self.canvas.placed.connect(self.place)
         self.canvas.moved.connect(self.drag_to)
+        self.canvas.holdStarted.connect(self.hold_start)
+        self.canvas.holdEnded.connect(self.hold_end)
+        self.canvas.holdCancelled.connect(self.hold_cancel)
         root.addWidget(self.canvas, 1)
+        # hold-to-track run state (see hold_start)
+        self.run: dict | None = None
+        self._shown_key: tuple[int, int] | None = None     # (video, k) whose picture is on the canvas
+        self._dwell = QTimer(self)
+        self._dwell.setSingleShot(True)
+        self._dwell.timeout.connect(self._hold_tick)
 
         side = QVBoxLayout()
         side.setSpacing(8)
@@ -167,7 +244,11 @@ class ClickPage(Page):
         nav2.addWidget(self.undo_btn)
         nav2.addWidget(self.del_btn)
         nav2.addStretch(1)
-        nav2.addWidget(label("Every"))
+        lay.addLayout(nav2)
+        nav3 = QHBoxLayout()
+        nav3.setSpacing(6)
+        nav2 = nav3
+        nav2.addWidget(label("Click every"))
         self.stride = NoWheelSpinBox()
         self.stride.setRange(1, 100)
         self.stride.setFixedWidth(60)
@@ -176,6 +257,19 @@ class ClickPage(Page):
         self.stride.editingFinished.connect(lambda: self.canvas.setFocus())   # B12: give arrows back
         nav2.addWidget(self.stride)
         nav2.addWidget(label("frames"))
+        nav2.addStretch(1)
+        nav2.addWidget(label("Hold-track at"))
+        self.rate = NoWheelSpinBox()
+        self.rate.setRange(1, 30)
+        self.rate.setSuffix(" fps")
+        self.rate.setFixedWidth(72)
+        self.rate.setValue(int(QSettings().value("hold_rate", 5)))
+        self.rate.setToolTip("Hold-to-track: press and hold on the feature and follow it with the cursor; required "
+                             "frames of this video advance at this rate and each records where the cursor is at the "
+                             "end of its display time. Release to stop, Esc to cancel, ⌘/Ctrl+Z undoes the whole hold.")
+        self.rate.valueChanged.connect(lambda v: QSettings().setValue("hold_rate", int(v)))
+        self.rate.editingFinished.connect(lambda: self.canvas.setFocus())
+        nav2.addWidget(self.rate)
         lay.addLayout(nav2)
         side.addWidget(c)
 
@@ -243,8 +337,15 @@ class ClickPage(Page):
         self.seq = [(i, k) for i in range(len(self.s.videos)) for k in req]
 
     def on_reset(self) -> None:
+        if self.run is not None:
+            self._hold_finish()
         self.undo_stack.clear()
         self.idx = 0
+
+    def leave(self) -> None:
+        if self.run is not None:     # leaving the page ends a run like a release (saved, undoable)
+            self.canvas._holding = False
+            self.hold_end()
 
     def enter(self) -> None:
         self._build_seq()
@@ -353,8 +454,18 @@ class ClickPage(Page):
         self.show_current()
 
     def undo(self) -> None:
+        if self.run is not None:
+            return
         while self.undo_stack:
-            i, k, before, after = self.undo_stack.pop()
+            e = self.undo_stack.pop()
+            if e[0] == "hold":                      # one step for a whole hold-run
+                _, i, before, start = e
+                for k, xy in before.items():
+                    self._set(i, k, xy)
+                self.ctrl.commit("clicks")
+                self.go(start)
+                return
+            i, k, before, after = e
             if i >= len(self.s.videos) or (i, k) not in self.seq:
                 continue
             self._set(i, k, before)
@@ -387,7 +498,94 @@ class ClickPage(Page):
         self.s.set_stride(v)
         self.ctrl.commit("stride")
 
+    # -- hold-to-track ----------------------------------------------------------------------------
+    # Sampling rule: frame k is displayed for 1/rate s; the cursor position is sampled at the END of that
+    # dwell (just before advancing), so the user has the whole dwell to settle on the feature. The press
+    # position itself is the pick for the frame on screen when the hold began.
+    def hold_start(self, p: QPointF) -> None:
+        if not self._can_click() or self.run is not None:
+            return
+        i, k = self.seq[self.idx]
+        rate = self.rate.value()
+        self.run = {"video": i, "start": self.idx, "before": {}, "rate": rate, "done": False,
+                    "last_save": time.monotonic()}
+        self.canvas.tracking = f"● tracking {rate} fps"
+        self._hold_record(p)
+        self._hold_advance()
+
+    def _hold_record(self, p: QPointF) -> None:
+        i, k = self.seq[self.idx]
+        r = self.run
+        if k not in r["before"]:
+            r["before"][k] = self.s.videos[i].clicks.get(k)
+        self.s.set_click(i, k, round(p.x(), 2), round(p.y(), 2))   # overwrites an existing click
+        self._fuse_timer.start()                                    # debounced live fusion
+
+    def _hold_advance(self) -> None:
+        r = self.run
+        if self.idx + 1 < len(self.seq) and self.seq[self.idx + 1][0] == r["video"]:
+            self.idx += 1
+            self.show_current()
+            self._dwell.start(int(1000 / r["rate"]))
+        else:                                       # never roll into the next video
+            r["done"] = True
+            self.show_current()
+            self.ctrl.message.emit("Hold reached the last frame of this video; release the mouse")
+        self._maybe_save()
+
+    def _hold_tick(self) -> None:
+        r = self.run
+        if r is None or r["done"]:
+            return
+        p = self.canvas.cursor_image_pos()
+        if self._shown_key != self.seq[self.idx] or p is None:
+            self._dwell.start(15)                   # not displayed yet, or cursor off the image: wait
+            return
+        self._hold_record(p)
+        self._hold_advance()
+
+    def _maybe_save(self) -> None:
+        if time.monotonic() - self.run["last_save"] > 1.0:          # coalesce autosave during a run
+            self.ctrl.save()
+            self.run["last_save"] = time.monotonic()
+
+    def _hold_finish(self) -> dict | None:
+        self._dwell.stop()
+        r, self.run = self.run, None
+        self.canvas.tracking = ""
+        self.canvas.update()
+        return r
+
+    def hold_end(self) -> None:
+        r = self._hold_finish()
+        if r is None:
+            return
+        changed = {k: b for k, b in r["before"].items()}
+        if changed:
+            self.undo_stack.append(("hold", r["video"], changed, r["start"]))
+        if r["done"]:                               # like a click on the last frame: move on
+            done, total = self.s.click_progress()
+            if done < total:
+                self.idx = self.idx + 1 if self.idx < len(self.seq) - 1 else self._first_missing(0)
+        self.ctrl.commit("clicks")                  # always saved at release
+        self.ctrl.message.emit(f"Tracked {len(changed)} frame{'s' if len(changed) != 1 else ''}")
+        self.show_current()
+
+    def hold_cancel(self) -> None:
+        r = self._hold_finish()
+        if r is None:
+            return
+        for k, b in r["before"].items():
+            self._set(r["video"], k, b)
+        self.idx = r["start"]
+        self.ctrl.commit("clicks")
+        self.ctrl.message.emit("Hold cancelled; clicks restored")
+        self.show_current()
+
     def shortcut(self, name: str) -> bool:
+        if self.run is not None:                    # no navigation while a hold-run owns the view
+            return True
+
         def home():
             self.go(self._video_bounds()[0]) if self.seq else None
 
@@ -420,13 +618,17 @@ class ClickPage(Page):
         self.canvas.point = QPointF(*clicks[k]) if k in clicks else None
         prev = [kk for kk in clicks if kk < k]
         self.canvas.ghost = QPointF(*clicks[max(prev)]) if prev else None
+        self._shown_key = None
         if src is not None:
             img = self.ctrl.frames.peek(v.path, f)
             if img is not None:
                 self.canvas.set_image(img)
+                self._shown_key = (i, k)
             else:
                 th = self.ctrl.thumbs(i)
-                self.canvas.set_image(th[f], QSize(src.width, src.height))
+                if th:   # the thumbnail of this very slice counts as displayed
+                    self.canvas.set_image(th[f], QSize(src.width, src.height))
+                    self._shown_key = (i, k)
                 self.ctrl.frames.request("click", v.path, f)
             ahead = [s.video_frame(vi, kk) for vi, kk in self.seq[self.idx + 1:self.idx + 4] if vi == i]
             self.ctrl.frames.prefetch(v.path, ahead)
@@ -463,6 +665,7 @@ class ClickPage(Page):
         i, k = self.seq[self.idx]
         if i < len(self.s.videos) and path == self.s.videos[i].path and frame == self.s.video_frame(i, k):
             self.canvas.set_image(img)
+            self._shown_key = (i, k)
 
     def table_values(self) -> list[tuple[str, str, str]]:
         """(clicks, lateral, depth) display strings per video (also used by tests)."""

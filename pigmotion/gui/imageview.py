@@ -344,6 +344,10 @@ class ImageView(QWidget):
     def on_release(self, p: QPointF, e) -> None: ...
     def paint_overlay(self, p: QPainter) -> None: ...
 
+    def strip_reserve(self) -> float:
+        """Width a subclass draws at the right of the caption strip (the caption is elided before it)."""
+        return 0.0
+
     # -- painting ---------------------------------------------------------
     def paintEvent(self, e) -> None:
         p = QPainter(self)
@@ -368,7 +372,7 @@ class ImageView(QWidget):
         p.fillRect(strip, QColor(theme.OVERLAY["strip"]))
         p.fillRect(QRectF(0, self.STRIP - 1, self.width(), 1), QColor(255, 255, 255, 30))
         f = theme.ui_font(13, bold=True)
-        right = self._tools.x() - 10
+        right = self._tools.x() - 10 - self.strip_reserve()
         x = 12.0
         status = "decoding…" if (self._pix is not None and self._low_res) else ""
         fs = theme.ui_font(12)

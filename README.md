@@ -52,6 +52,19 @@ instruction and Back / Next buttons.
    and per-video pick-noise RMS (lateral needs ≥3 videos, depth ≥2). After a
    stride change, clicks off the new grid are counted (they still shape the
    interpolation) and can be deleted.
+   **Hold-to-track:** press on the feature and keep the button down (> 0.25 s);
+   the required frames of the current video then advance at the *Hold* rate
+   (1–30 fps, remembered) while you follow the feature with the cursor. The press
+   position is the pick for the frame shown when the hold began; every later
+   frame is shown for 1/rate s and records the cursor position **at the end of
+   that dwell**, just before advancing (so you have the whole dwell to settle).
+   Existing clicks on those frames are overwritten. The run never advances past
+   a frame that is not on screen (it slows down instead), pauses while the cursor
+   is off the image, and stops at the last required frame of the video. Release
+   to stop (the view stays on the next unrecorded frame); Esc cancels and
+   restores; ⌘/Ctrl+Z undoes the whole hold in one step. Pressing on an existing
+   point still drags it. The session is saved at most once a second during a
+   run and always on release.
 5. **Orientation** — on the ≈0° reference frame click the badge on the side
    that is +x; tick *Flip y handedness* if the probe angles increase clockwise
    seen from above. Required before export.
@@ -82,6 +95,7 @@ remembered between runs.
 | ⌘/Ctrl + Z | undo click or drag (Click); undo the last start/end mark (Sync, End): restores that video's frame and exactly the clicks the mark discarded; refused if that video changed since or later clicks would be lost |
 | N | next unclicked frame |
 | Delete | remove the point on this frame |
+| Press and hold (Click) | hold-to-track at the Hold rate; Esc cancels the run |
 | Scroll / pinch | zoom about the cursor; right- or middle-drag pans |
 | ⌘/Ctrl + Shift + D | toggle light / dark |
 | F1 | shortcut list |

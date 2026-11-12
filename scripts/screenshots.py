@@ -16,12 +16,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import QPointF, QSettings  # noqa: E402
+from PySide6.QtCore import QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 from pigmotion.gui import theme  # noqa: E402
 from pigmotion.gui.app import create_app  # noqa: E402
 from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, export_csv, mark_ends, mark_starts,  # noqa: E402
-                                       pump, settle)
+                                       pump, settle, wait_until)
 from pigmotion.session import Stage  # noqa: E402
 
 
@@ -105,6 +106,22 @@ def main() -> None:
     shot("04b_click_3_done", cp.canvas, prep=lambda: cp.canvas.fit_view())
     shot("04c_click_zoomed", cp.canvas, prep=zoom)
     cp.canvas.fit_view()
+    # hold-to-track mid-run on video 4 (rate 2 fps so the run is still going while both themes are shot)
+    cp.jump_video(4)
+    settle(win, cp.canvas)
+    cp.rate.setValue(2)
+    c = cp.canvas
+    track = [c.to_widget(QPointF(700 + 6 * j, 560 + 8 * j)).toPoint() for j in range(4)]
+    QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, track[0])
+    wait_until(lambda: cp.run is not None, 5, "hold to start")
+    for q in track[1:3]:
+        QTest.mouseMove(c, q)
+        n = len(cp.run["before"])
+        wait_until(lambda: len(cp.run["before"]) > n, 5, "hold tick")
+    QTest.mouseMove(c, track[3])
+    shot("04d_click_hold_tracking", c)
+    QTest.mouseRelease(c, Qt.LeftButton, Qt.NoModifier, track[3])
+    cp.rate.setValue(5)
     win.goto(Stage.EXPORT)
     shot("07a_results_before_orientation")
     win.goto(Stage.CLICK)
