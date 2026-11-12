@@ -13,7 +13,7 @@ from ..session import Session, Stage
 from . import theme, widgets
 from .controller import STAGE_TITLES, STAGES, SessionController, autosave_dir
 from .icons import ThemedIcons
-from .pages import ClickPage, ImportPage, OrientPage, Page, ResultsPage, ScalePage, SyncPage
+from .pages import ClickPage, ImportPage, OrientPage, Page, ResultsPage, ScalePage, SyncPage, WidthPage
 from .widgets import Stepper, button, label
 
 SHORTCUT_HELP = """<table cellspacing=4>
@@ -24,13 +24,14 @@ SHORTCUT_HELP = """<table cellspacing=4>
 <tr><td><b>Space</b></td><td>play / pause (Sync); hold + drag to pan (Click, Scale)</td></tr>
 <tr><td><b>M or Enter</b></td><td>mark start / end frame</td></tr>
 <tr><td><b>⌘/Ctrl + Z</b></td><td>undo click (Click) or last start/end mark (Sync, End)</td></tr>
-<tr><td><b>N</b></td><td>next unclicked frame</td></tr>
-<tr><td><b>Delete</b></td><td>remove the point on this frame</td></tr>
+<tr><td><b>N</b></td><td>next unlabelled frame</td></tr>
+<tr><td><b>X</b></td><td>Click: feature not visible on this frame (then the next frame follows)</td></tr>
+<tr><td><b>Delete</b></td><td>remove the point or not-visible mark on this frame</td></tr>
 <tr><td><b>Scroll / pinch</b></td><td>zoom about the cursor; right- or middle-drag pans; double-click fits (Sync)</td></tr>
 <tr><td><b>⌘/Ctrl + Shift + D</b></td><td>toggle light / dark theme</td></tr>
 </table>"""
 
-NO_REPEAT = {"mark", "space", "delete", "next_unclicked"}   # B2: holding these must not fire repeatedly
+NO_REPEAT = {"mark", "space", "delete", "next_unclicked", "hide"}   # B2: holding these must not fire repeatedly
 KEYMAP = {
     (Qt.Key_Left, False): "left", (Qt.Key_Right, False): "right",
     (Qt.Key_Left, True): "shift_left", (Qt.Key_Right, True): "shift_right",
@@ -38,6 +39,7 @@ KEYMAP = {
     (Qt.Key_Home, True): "shift_home", (Qt.Key_End, True): "shift_end",
     (Qt.Key_Return, False): "mark", (Qt.Key_Enter, False): "mark", (Qt.Key_M, False): "mark",
     (Qt.Key_N, False): "next_unclicked", (Qt.Key_Delete, False): "delete", (Qt.Key_Backspace, False): "delete",
+    (Qt.Key_X, False): "hide",
 }
 
 
@@ -98,7 +100,7 @@ class MainWindow(QMainWindow):
             Stage.IMPORT: ImportPage(self.ctrl), Stage.START: SyncPage(self.ctrl, "start"),
             Stage.END: SyncPage(self.ctrl, "end"), Stage.CLICK: ClickPage(self.ctrl),
             Stage.ORIENT: OrientPage(self.ctrl), Stage.SCALE: ScalePage(self.ctrl),
-            Stage.EXPORT: ResultsPage(self.ctrl),
+            Stage.WIDTH: WidthPage(self.ctrl), Stage.EXPORT: ResultsPage(self.ctrl),
         }
         self.stack = QStackedWidget()
         for p in self.pages.values():
@@ -116,7 +118,11 @@ class MainWindow(QMainWindow):
         self.ctrl.reset.connect(self._on_reset)
         self.ctrl.message.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.ctrl.saveError.connect(lambda m: (self.statusBar().showMessage(m, 15000), self._update_chrome()))
+        theme.manager().add_root(self)
+        # every widget gets several events while restyled; an app-wide Python filter added ~25% to a toggle
+        theme.manager().aboutToChange.connect(self._lift_key_filter)
         theme.manager().changed.connect(self._on_theme)
+        self._key_filter = True
         QApplication.instance().installEventFilter(self)
         self._on_theme()
         self.goto(Stage.IMPORT, force=True)
@@ -304,7 +310,13 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self._try_resume()
 
+    def _lift_key_filter(self) -> None:
+        if self._key_filter:
+            QApplication.instance().removeEventFilter(self)
+
     def _on_theme(self) -> None:
+        if self._key_filter:
+            QApplication.instance().installEventFilter(self)
         m = theme.manager()
         self._icons.set(self.theme_btn, "sun" if m.name == "dark" else "moon")
         self.theme_btn.setToolTip("Switch to light theme" if m.name == "dark" else "Switch to dark theme")
@@ -317,7 +329,7 @@ class MainWindow(QMainWindow):
         st = self.ctrl.stage_status()
         j = STAGES.index(page.stage)
         self.stepper.set_state(j, [st[s][0] for s in STAGES], [st[s][1] for s in STAGES], [st[s][2] for s in STAGES],
-                               [s in (Stage.ORIENT, Stage.SCALE) for s in STAGES])
+                               [s in (Stage.ORIENT, Stage.SCALE, Stage.WIDTH) for s in STAGES])
         self.step_lbl.setText(f"Step {j + 1} of {len(STAGES)}")
         self.ins_lbl.setText(page.instruction())
         self.back_btn.setEnabled(j > 0)
@@ -373,6 +385,7 @@ class MainWindow(QMainWindow):
                 QSettings().setValue("last_session", str(self.ctrl.path))
         for d in self.findChildren(QMessageBox):   # non-blocking notices die with the window
             d.close()
+        self._key_filter = False
         QApplication.instance().removeEventFilter(self)
         self.ctrl.shutdown()
         super().closeEvent(e)

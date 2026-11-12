@@ -17,6 +17,7 @@ from ..session import Stage
 # Plausible picks for the 9 example videos (frame indices); purely synthetic.
 DEMO_STARTS = [14, 31, 6, 47, 22, 39, 11, 27, 18]
 DEMO_RUN = [118, 124, 112, 130, 121, 116, 127, 119, 125]   # end = start + run
+DEMO_HALF_SLICE_PX = 12.0   # feature visible while its out-of-plane offset is within this (demo only)
 
 
 def pump(ms: int = 0) -> None:
@@ -46,11 +47,23 @@ def settle(win, view=None, timeout: float = 15.0) -> None:
     pump(30)
 
 
+def _path(k: int, L: int) -> tuple[float, float, float]:
+    ph = 2 * math.pi * k / max(L - 1, 1)
+    return 28 * math.sin(ph), 14 * (1 - math.cos(ph)), 46 * math.sin(ph / 2)
+
+
+def synthetic_visible(k: int, L: int, angle_deg: float, half_slice: float = DEMO_HALF_SLICE_PX) -> bool:
+    """The demo feature is in video i's image plane while its out-of-plane offset is <= half_slice;
+    videos far from the motion direction lose it for longer. Always visible at k = 0."""
+    x, y, _ = _path(k, L)
+    t = math.radians(angle_deg)
+    return abs(-math.sin(t) * x + math.cos(t) * y) <= half_slice
+
+
 def synthetic_click(i: int, k: int, L: int, angle_deg: float, rng: np.random.Generator,
                     noise_px: float = 1.2) -> tuple[float, float]:
     """Project a smooth 3D breathing path into video i (image-right = +lateral)."""
-    ph = 2 * math.pi * k / max(L - 1, 1)
-    x, y, z = 28 * math.sin(ph), 14 * (1 - math.cos(ph)), 46 * math.sin(ph / 2)
+    x, y, z = _path(k, L)
     t = math.radians(angle_deg)
     u = math.cos(t) * x + math.sin(t) * y
     cx, cy = 690 + 9 * i, 560 + 6 * i
@@ -74,17 +87,44 @@ def mark_ends(win, which: list[int], starts=DEMO_STARTS, runs=DEMO_RUN) -> None:
         page.mark()
 
 
-def click_videos(win, which: list[int], seed: int = 0, partial: int | None = None, noise_px: float = 1.2) -> None:
-    """Place synthetic clicks on every required frame of the given videos (first `partial` only if set)."""
+def click_videos(win, which: list[int], seed: int = 0, partial: int | None = None, noise_px: float = 1.2,
+                 hide: bool = False) -> None:
+    """Label the required frames of the given videos in the Click page's own order (grid first, then
+    the frames around visibility changes); `partial` stops after that many labels per video.
+    hide: frames where synthetic_visible is False get "not visible" (X) instead of a click."""
     page = win.pages[Stage.CLICK]
     s = win.ctrl.session
     L = s.common_length()
     rng = np.random.default_rng(seed)
     for i in which:
-        ks = s.required_indices()[: partial] if partial else s.required_indices()
-        for k in ks:
+        last, n = -1, 0
+        while partial is None or n < partial:
+            k = s.next_missing(i, last)
+            if k is None:
+                break
             page.go(page.seq.index((i, k)))
-            page.place(QPointF(*synthetic_click(i, k, L, s.videos[i].angle_deg, rng, noise_px)))
+            if hide and not synthetic_visible(k, L, s.videos[i].angle_deg):
+                page.hide_current()
+            else:
+                page.place(QPointF(*synthetic_click(i, k, L, s.videos[i].angle_deg, rng, noise_px)))
+            last, n = k, n + 1
+
+
+def synthetic_width_px(angle_deg: float) -> float:
+    """Demo feature: an ellipse in x-y, 52 px across along 30 deg, 30 px across it."""
+    t = math.radians(angle_deg - 30.0)
+    return 1 / math.hypot(math.cos(t) / 52, math.sin(t) / 30)
+
+
+def measure_widths(win, which: list[int]) -> None:
+    """Two edge clicks per video on the Width page, centred on that video's k=0 synthetic click."""
+    page = win.pages[Stage.WIDTH]
+    s = win.ctrl.session
+    for i in which:
+        page.load(i)
+        cx, cy = synthetic_click(i, 0, 2, s.videos[i].angle_deg, np.random.default_rng(0), 0.0)
+        w = synthetic_width_px(s.videos[i].angle_deg)
+        page.set_points((round(cx - w / 2, 1), cy - 2), (round(cx + w / 2, 1), cy + 3))
 
 
 def export_csv(win, path: str | Path):

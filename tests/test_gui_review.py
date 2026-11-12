@@ -202,8 +202,9 @@ def test_end_marks_via_keys_and_length(win, answer):
         _key(ep.view, Qt.Key_Return)
     s = win.ctrl.session
     assert [v.end for v in s.videos] == list(ends)
-    assert s.common_length() == 91                     # min(101, 121, 91): inclusive end
-    assert s.video_frame(2, s.common_length() - 1) == 95
+    assert s.common_length() == 121                    # max(101, 121, 91): inclusive end, longest breath
+    assert s.video_frame(1, s.common_length() - 1) == 140
+    assert s.data_length(2) == 121                     # video 2 plays on past its end mark (95)
 
 
 # -- click page: coordinate mapping, attribution, undo ------------------------------
@@ -331,7 +332,7 @@ def test_repick_start_from_stack_asks_and_clears(win, answer):
     assert len(asked) == 2 and s.videos[1].start == STARTS[1] + 1 and s.videos[1].clicks == {}
     # video 1 now has 284 - 21 = 263 frames left, so L 264 -> 263: the others lose k=263 only
     import re
-    assert re.search(r"\b6 clicks\b", asked[1]), asked[1]   # 4 own + k=263 in videos 0 and 2
+    assert re.search(r"\b6 frame labels\b", asked[1]), asked[1]   # 4 own + k=263 in videos 0 and 2
     assert s.common_length() == 263
     assert sorted(s.videos[0].clicks) == sorted(s.videos[2].clicks) == [0, 100, 200]
 
@@ -351,8 +352,8 @@ def test_end_mode_toggle_asks_and_prunes(win, answer):
     assert not s.use_end_frames and ep.choice.value() == "crop" and len(asked) == 1
     QTest.mouseClick(ep.choice.buttons["pick"], Qt.LeftButton)
     pump(5)
-    assert s.use_end_frames and s.common_length() == 91
-    assert all(sorted(v.clicks) == [0] for v in s.videos)   # 100, 200, 263 >= 91 dropped
+    assert s.use_end_frames and s.common_length() == 121     # longest breath
+    assert all(sorted(v.clicks) == [0, 100] for v in s.videos)   # 200, 263 >= 121 dropped
 
 
 def test_start_after_disabled_end_frame(win, answer):
@@ -409,7 +410,9 @@ def test_orientation_badge_scale_clicks_and_export(win, tmp_path):
     mmpp = 15.0 / math.dist(e1, e2)
     sc = win.ctrl.session.scale
     assert sc.mm == pytest.approx(15.0) and sc.mm_per_px == pytest.approx(mmpp, rel=1e-4)
-    # results: table == CSV == hand values
+    # results: table == CSV == hand values. No smoothing and a huge slice thickness put mu at its floor
+    # (MU_RANGE[0]): with 0/20/40 deg views that biases the least-squares point by ~1e-3 relative.
+    win.ctrl.session.smoothing, win.ctrl.session.slice_mm = 0.0, 1e5
     assert win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     out = rp.export_to(str(tmp_path / "o.csv"))
@@ -420,10 +423,10 @@ def test_orientation_badge_scale_clicks_and_export(win, tmp_path):
     for k in (0, 1, 100, 150, L - 1):
         want = np.array([-(k / 100), -(-k / 50), k / 25])   # x_sign = -1 flips x and y
         got = np.array([float(rows[k][c]) for c in ("x_px", "y_px", "z_px")])
-        np.testing.assert_allclose(got, want, atol=2e-4)
-        np.testing.assert_allclose([float(rows[k][c]) for c in ("x_mm", "y_mm", "z_mm")], want * mmpp, atol=2e-4)
+        np.testing.assert_allclose(got, want, atol=0.02)
+        np.testing.assert_allclose([float(rows[k][c]) for c in ("x_mm", "y_mm", "z_mm")], want * mmpp, atol=0.02 * mmpp)
         if model is not None:
-            vals = [model.value(k, c) for c in range(8)]
+            vals = [model.value(k, c) for c in range(9)]
             np.testing.assert_allclose(vals, [float(rows[k][c]) for c in rows[k]], atol=2e-4)
 
 

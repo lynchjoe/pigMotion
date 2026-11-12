@@ -5,12 +5,12 @@ import math
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QScrollBar, QSizePolicy, QToolTip, QWidget
 
 from . import theme
 
-__all__ = ["ScrubTimeline", "TrackStack", "StackRow", "nice_step"]
+__all__ = ["ScrubTimeline", "TrackStack", "StackRow", "FrameTrack", "nice_step"]
 
 
 def nice_step(span: float, target: int) -> float:
@@ -218,6 +218,7 @@ class TrackStack(QWidget):
         self.fps = 30.0
         self.pending_text = ""
         self.show_ends = False
+        self.limit_word = "limiting"       # row tag for limiting_videos ("longest" with end frames)
         self._hover: int | None = None
         self.sb = QScrollBar(Qt.Vertical, self)
         self.sb.valueChanged.connect(self.update)
@@ -225,9 +226,9 @@ class TrackStack(QWidget):
         theme.manager().changed.connect(self.update)
 
     def set_rows(self, rows: list[StackRow], total: int, L: int | None, fps: float, pending_text: str = "",
-                 show_ends: bool = False) -> None:
+                 show_ends: bool = False, limit_word: str = "limiting") -> None:
         self.rows, self.total, self.L, self.fps = rows, total, L, fps or 30.0
-        self.pending_text, self.show_ends = pending_text, show_ends
+        self.pending_text, self.show_ends, self.limit_word = pending_text, show_ends, limit_word
         self._layout_scroll()
         cur = [j for j, r in enumerate(rows) if r.current]
         if cur:
@@ -371,7 +372,7 @@ class TrackStack(QWidget):
             p.setPen(QColor(t["muted"]))
             sub = f"f{r.start}" + (f"–{r.end}" if self.show_ends and r.end is not None else "")
             if r.limiting:
-                sub += "  · limiting"
+                sub += f"  · {self.limit_word}"
             p.drawText(QRectF(66, rr.top(), self.LABEL_W - 66, rr.height()), Qt.AlignLeft | Qt.AlignVCenter, sub)
             sx0, sx1 = ax - r.start * ppf, ax + (r.n - r.start) * ppf
             strip = QRectF(sx0, rr.top(), sx1 - sx0, rr.height())
@@ -382,18 +383,23 @@ class TrackStack(QWidget):
             p.fillRect(strip, QColor(t["track_bg"]))
             _tiles(p, r.thumbs, strip, lambda x, r=r: r.start + (x - ax) / ppf)
             hi = None
-            if self.L is not None:
-                hi = ax + self.L * ppf
+            kept = None if self.L is None else min(self.L, r.n - r.start)   # < L: file ends inside the crop
+            if kept is not None:
+                hi = ax + kept * ppf
             elif self.show_ends and r.end is not None:
                 hi = ax + (r.end - r.start + 1) * ppf
             p.fillRect(QRectF(sx0, rr.top(), ax - sx0, rr.height()), shade)
             if hi is not None:
                 p.fillRect(QRectF(hi, rr.top(), sx1 - hi, rr.height()), shade)
             p.restore()
-            if self.L is not None:
+            if kept is not None:
                 p.setPen(QPen(theme.color("accent"), 2))
                 p.setBrush(Qt.NoBrush)
-                p.drawRoundedRect(QRectF(ax, rr.top() + 1, self.L * ppf, rr.height() - 2), 3, 3)
+                p.drawRoundedRect(QRectF(ax, rr.top() + 1, kept * ppf, rr.height() - 2), 3, 3)
+                if kept < self.L:                   # no data for the rest of the common window
+                    p.setPen(QPen(QColor(t["border_strong"]), 1.2, Qt.DashLine))
+                    p.drawRoundedRect(QRectF(ax + kept * ppf, rr.top() + 1, (self.L - kept) * ppf, rr.height() - 2),
+                                      3, 3)
             if self.show_ends and r.end is not None:
                 _vline(p, ax + (r.end - r.start + 1) * ppf, rr.top() - 1, rr.bottom() + 1, mark, 2.0, dashed=True)
         nrows = len(self.rows)
@@ -419,4 +425,134 @@ class TrackStack(QWidget):
             p.setPen(QColor(t["text"]))
             w = QFontMetricsF(f).horizontalAdvance("start")
             p.drawText(QPointF(ax - w - 5, self.RULER - 7), "start")
+        p.end()
+
+
+class FrameTrack(QWidget):
+    """One video's slice frames 0..L-1 on the Click page: resolved state as a band, labels as markers.
+
+    Clicks: full-height tick; hidden marks: short tick with an x cap ("not visible"); missing required
+    frames: hollow tick; no data (file ended): hatched grey. Click a frame to go there.
+    """
+    frameClicked = Signal(int)
+    H = 30
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.H)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.states: list = []          # Session.resolved_states(i)
+        self.clicked: set[int] = set()
+        self.hidden: set[int] = set()
+        self.missing: set[int] = set()
+        self.current: int | None = None
+        theme.manager().changed.connect(self.update)
+
+    def set_data(self, states: list, clicked, hidden, missing, current: int | None) -> None:
+        self.states, self.clicked, self.hidden = states, set(clicked), set(hidden)
+        self.missing, self.current = set(missing), current
+        self.update()
+
+    def _band(self) -> QRectF:
+        return QRectF(1, 5, self.width() - 2, self.H - 10)
+
+    def x_of(self, k: float) -> float:
+        b = self._band()
+        return b.left() + (k + 0.5) / max(len(self.states), 1) * b.width()
+
+    def k_at(self, x: float) -> int | None:
+        n = len(self.states)
+        if not n:
+            return None
+        b = self._band()
+        return min(max(int((x - b.left()) / max(b.width(), 1) * n), 0), n - 1)
+
+    def describe(self, k: int) -> str:
+        st = self.states[k]
+        if k in self.clicked:
+            what = "clicked"
+        elif k in self.hidden:
+            what = "not visible (marked)"
+        elif st == "no_data":
+            what = "no data (this video's file has ended)"
+        elif st == "hidden":
+            what = "not visible (between two not-visible marks)"
+        elif isinstance(st, tuple):
+            what = "interpolated"
+        else:
+            what = "unlabelled"
+        return f"slice {k + 1}: {what}" + (" · needs a label" if k in self.missing else "")
+
+    def mousePressEvent(self, e) -> None:
+        k = self.k_at(e.position().x())
+        if e.button() == Qt.LeftButton and k is not None:
+            self.frameClicked.emit(k)
+
+    def mouseMoveEvent(self, e) -> None:
+        k = self.k_at(e.position().x())
+        if k is not None:
+            QToolTip.showText(e.globalPosition().toPoint(), self.describe(k), self)
+
+    def paintEvent(self, e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = theme.tokens()
+        b = self._band()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(t["track_bg"]))
+        p.drawRoundedRect(b, 4, 4)
+        n = len(self.states)
+        if not n:
+            p.end()
+            return
+        fw = b.width() / n
+        acc, hid = QColor(t["accent"]), QColor(t["hidden"])
+        pos_fill, hid_fill = QColor(acc), QColor(hid)
+        pos_fill.setAlpha(70)
+        hid_fill.setAlpha(80)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(b, 4, 4)
+        p.setClipPath(clip)
+        for k, st in enumerate(self.states):        # resolved-state band (merged runs keep it cheap)
+            if isinstance(st, tuple):
+                c = pos_fill
+            elif st == "hidden":
+                c = hid_fill
+            else:
+                continue
+            p.fillRect(QRectF(b.left() + k * fw, b.top() + b.height() * 0.3, fw + 0.6, b.height() * 0.4), c)
+        nd = [k for k, st in enumerate(self.states) if st == "no_data"]
+        if nd:                                       # greyed, hatched: cannot be labelled
+            r = QRectF(b.left() + nd[0] * fw, b.top(), (nd[-1] + 1 - nd[0]) * fw, b.height())
+            p.fillRect(r, QColor(t["border_strong"]))
+            p.fillRect(r, QBrush(QColor(t["surface"]), Qt.BDiagPattern))
+        p.restore()
+        lw = max(1.5, min(3.0, fw * 0.8))
+        for k in sorted(self.missing):
+            p.setPen(QPen(QColor(t["muted"]), 1.0))
+            p.drawLine(QPointF(self.x_of(k), b.bottom() - 1), QPointF(self.x_of(k), b.bottom() - 6))
+        p.setPen(QPen(acc, lw))
+        for k in self.clicked:
+            if k < n:
+                p.drawLine(QPointF(self.x_of(k), b.top() + 1), QPointF(self.x_of(k), b.bottom() - 1))
+        p.setPen(QPen(hid, lw))
+        for k in self.hidden:
+            if k < n:
+                x = self.x_of(k)
+                p.drawLine(QPointF(x, b.center().y()), QPointF(x, b.bottom() - 1))
+        p.setPen(QPen(hid, 1.4))
+        for k in self.hidden:                        # small x above the tick: "not visible"
+            if k < n:
+                x, y = self.x_of(k), b.top() + 4
+                p.drawLine(QPointF(x - 2.5, y - 2.5), QPointF(x + 2.5, y + 2.5))
+                p.drawLine(QPointF(x - 2.5, y + 2.5), QPointF(x + 2.5, y - 2.5))
+        if self.current is not None and 0 <= self.current < n:
+            x = self.x_of(self.current)
+            p.setPen(QPen(QColor(t["text"]), 1.5))
+            p.drawLine(QPointF(x, 0), QPointF(x, self.H))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(t["text"]))
+            p.drawPolygon(QPolygonF([QPointF(x - 4, 0), QPointF(x + 4, 0), QPointF(x, 5)]))
         p.end()

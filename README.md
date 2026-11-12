@@ -7,7 +7,8 @@ Geometry: depth (image down) is world +z in every video. Video *i* at angle θ�
 has its image-right axis along aᵢ = (cos θᵢ, sin θᵢ) in world x–y
 (`flip_y` → (cos θᵢ, −sin θᵢ)). The +x label on the reference (≈0°) video sets
 the sign of image-right for all videos. Videos are time-aligned by a
-user-picked start frame and cropped to a common length L.
+user-picked start frame and cropped to a common length L (the longest marked
+breath when end frames are picked, else the shortest remaining run).
 
 ```
 ~/.venvs/pigMotion/bin/python -m pip install -e .        # optional
@@ -25,7 +26,7 @@ user-picked start frame and cropped to a common length L.
 ~/.venvs/pigMotion/bin/python -m pigmotion --new            # start empty
 ```
 
-The window is a 7-step wizard; the stepper at the top shows where you are and
+The window is an 8-step wizard; the stepper at the top shows where you are and
 lets you jump back (or forward to any unlocked step). Each step has a one-line
 instruction and Back / Next buttons.
 
@@ -43,25 +44,56 @@ instruction and Back / Next buttons.
    the bottom, slid so every start frame sits on one vertical line; click a
    row to re-pick it.
 3. **End of slice** — either pick each video's last exhalation frame, or crop
-   all to the shortest remaining run. Either way every slice is cropped to the
-   common length L (shown with the limiting video; kept region outlined).
-4. **Click** — click the feature's centre of mass; the next required frame
-   (every *stride* frames plus the last) follows automatically, video by video.
-   Drag a point to adjust. A dashed yellow ghost shows the previous click. The
-   side panel shows progress, the live fused x/y/z (px; x/y need ≥2 angles)
-   and per-video pick-noise RMS (lateral needs ≥3 videos, depth ≥2). After a
-   stride change, clicks off the new grid are counted (they still shape the
-   interpolation) and can be deleted.
+   all to the shortest remaining run. With picked ends the common length is the
+   **longest** marked breath, L = max(end − start + 1): videos with a shorter
+   breath keep playing past their end mark (dashed line), and where a video's
+   file runs out (start + k ≥ frame count) its remaining frames are **no data**
+   (not required, excluded from fusion, greyed in the Click track; the stack
+   shows them as a dashed outline). Without end frames L = min(frame count −
+   start) as before. The stack tags the video that sets L ("longest" /
+   "limiting").
+4. **Click** — every frame k of a video is exactly one of *clicked*, *not
+   visible* (hidden) or unlabelled. Click the feature's centre of mass, or press
+   **X** / *Not visible* when the feature has left this probe position's image
+   plane (frame 0 is always visible: the feature is on the probe axis there, so
+   X is refused on it). Either way the next required frame follows. A click on a
+   hidden frame replaces the mark; Delete removes either; ⌘/Ctrl+Z undoes either.
+   A hidden frame shows a "⊘ Not visible in this frame" badge.
+   **Two passes.** First pass: the stride grid 0, N, 2N, … plus the video's last
+   frame with data. Between consecutive labelled frames of the same kind the gap
+   is filled (clicks interpolate linearly, hidden marks stay hidden). Where two
+   consecutive grid frames disagree (visible → not, or back) every frame between
+   them becomes required, and each needs its own label. Off-grid labels count as
+   knots: two consecutive labels of different kinds more than one frame apart, with
+   no grid frame between, also make the frames between required. The page stays on
+   the current video until it is complete; once its grid is done, the status line
+   says "Second pass: N frames around visibility changes" and the page walks
+   those frames. The frame track under the progress bar shows the current video:
+   clicks (full ticks), hidden marks (short ticks with an ×), the filled /
+   interpolated state as a band, required frames still missing (small hollow
+   ticks), no data (hatched grey); click it to jump. Progress is labelled /
+   required with each video's own (growing) required set; the *Videos* table's
+   *Done* row ticks a video when it is complete. Switch video any time by
+   clicking its column (cell or header) in the *Videos* table. Drag a point to
+   adjust. A dashed yellow ghost shows the previous click. The side panel shows the
+   live fused x/y/z (px; bridged frames dashed) and per-video fit residual RMS
+   (lateral, depth). After a stride change, labels the new required set does not
+   include are counted as off-grid (they still shape the trajectory) and can be
+   deleted.
    **Hold-to-track:** press on the feature and keep the button down (> 0.25 s);
    the required frames of the current video then advance at the *Hold* rate
    (1–30 fps, remembered) while you follow the feature with the cursor. The press
    position is the pick for the frame shown when the hold began; every later
    frame is shown for 1/rate s and records the cursor position **at the end of
    that dwell**, just before advancing (so you have the whole dwell to settle).
-   Existing clicks on those frames are overwritten. The run never advances past
+   Existing clicks and not-visible marks on those frames are overwritten (a hold
+   records clicks only; it walks the video's required frames, re-reading them
+   after every record, so it can run into newly required transition frames). The
+   run never advances past
    a frame that is not on screen (it slows down instead), pauses while the cursor
    is off the image, and stops at the last required frame of the video. Release
-   to stop (the view stays on the next unrecorded frame); Esc cancels and
+   to stop (the view stays on the next unrecorded frame; if the run reached the
+   last frame, release moves on like a click); Esc cancels and
    restores; ⌘/Ctrl+Z undoes the whole hold in one step. Pressing on an existing
    point still drags it. The session is saved at most once a second during a
    run and always on release.
@@ -72,11 +104,32 @@ instruction and Back / Next buttons.
    keeps it vertical, the loupe magnifies), enter the distance in cm or mm.
    Further clicks never reset the points (use *Clear points*). A scale outside
    0.03–1 mm/px is flagged. Optional: without it only px columns are exported.
-7. **Results** — table, trajectory plots, residuals, *Export CSV…* (writes
+7. **Width** (optional) — on each video's first slice (frame 0: the feature is
+   on the probe axis and visible everywhere) click the feature's left and right
+   edges; the same two-point interaction as Scale (drag to refine, loupe, a
+   third click never resets; *Clear* restarts). Only the image-x separation is
+   used; the bracket shows it in px and mm. The list on the right shows every
+   video's width and jumps between them; after a measurement the next unmeasured
+   video follows. A video's width is cleared when its start frame changes, kept
+   on stride changes. Results is reachable without this step (defaults are used
+   and the checklist says so).
+8. **Results** — table (with a *views* column), *Plots* and *3D* tabs, fit
+   residuals, *Smoothing* slider and *Slice thickness*, *Export CSV…* (writes
    `name.csv` + `name.json`, see `pigmotion.export`) and *Copy to clipboard*
    (tab-separated). Until +x is labelled, x/y are marked provisional (*) and
-   export is blocked. Exporting with incomplete videos or undetermined x/y asks
-   first and lists which videos are fused.
+   export is blocked. Exporting with incomplete videos or bridged frames asks
+   first and lists which videos are fused. Selecting a table row moves the
+   current-frame marker in the plots and the 3D view (and the 3D frame slider
+   selects the row).
+   **3D tab:** orthographic view of the trajectory (mm, or px without a scale),
+   +z (deeper) drawn downward. Drag rotates (azimuth about z, elevation clamped
+   to ±89°), scroll / pinch zooms, double-click resets. Faint grids and the
+   path's shadows on the three back planes help read depth; the origin (frame
+   0) is a hollow dot; bridged stretches are dashed. Play/pause loops at
+   0.25×–2× real time (from fps) with a fading trail; the slider scrubs.
+   *Probe planes* shows each video's image plane through the z axis, highlighting
+   the planes that see the feature at the current frame. Playback stops when
+   the tab or page is hidden.
 
 Sessions autosave after every change (status bar shows the file; new sessions
 go to the app-data folder until *File → Save session as…*). Reopening restores
@@ -93,8 +146,9 @@ remembered between runs.
 | Space | play / pause (Sync); hold and drag to pan (Click, Scale) |
 | M or Enter | mark start / end frame |
 | ⌘/Ctrl + Z | undo click or drag (Click); undo the last start/end mark (Sync, End): restores that video's frame and exactly the clicks the mark discarded; refused if that video changed since or later clicks would be lost |
-| N | next unclicked frame |
-| Delete | remove the point on this frame |
+| N | next unlabelled required frame (current video first, then the following videos) |
+| X | Click: feature not visible on this frame; the next frame follows (not on frame 0) |
+| Delete | remove the point or not-visible mark on this frame |
 | Press and hold (Click) | hold-to-track at the Hold rate; Esc cancels the run |
 | Scroll / pinch | zoom about the cursor; right- or middle-drag pans |
 | ⌘/Ctrl + Shift + D | toggle light / dark |
@@ -107,7 +161,8 @@ Screenshots of every stage in both themes: `docs/screenshots/`, regenerated by
 GUI code: `pigmotion/gui/` — `app.py` (entry), `mainwindow.py`, `controller.py`
 (session + autosave + stage gating), `media.py` (off-thread video open and
 latest-only frame decoding), `theme.py` (token dict → palette + stylesheet),
-`imageview.py`, `timeline.py`, `plots.py`, `widgets.py`, `pages/` (one per step).
+`imageview.py`, `timeline.py` (filmstrip, synced stack, Click frame track), `plots.py`, `view3d.py`
+(Results 3D tab), `widgets.py`, `pages/` (one per step).
 
 ## Core API
 
@@ -158,7 +213,9 @@ reopens and decodes from frame 0 (exact but slower).
 
 `@dataclass VideoEntry`: `path: str`, `angle_deg: float`, `start: int | None`,
 `end: int | None` (inclusive), `frame_count: int | None`, `fps: float | None`,
-`clicks: dict[int, tuple[float, float]]` (k → (px, py)); property `name`.
+`clicks: dict[int, tuple[float, float]]` (k → (px, py)), `hidden: set[int]`
+(k marked not visible; disjoint from `clicks`, never 0), `width` (two edge
+points on slice 0, or None); properties `name`, `width_px` (|Δx|).
 
 `@dataclass ScaleCalibration`: `p1, p2: tuple[float, float] | None`, `mm: float | None`,
 `video_index`, `frame` (where it was clicked, for redisplay); properties
@@ -166,7 +223,8 @@ reopens and decodes from frame 0 (exact but slower).
 
 `@dataclass Session`: fields `videos`, `angle_mode` ("fixed" | "filename" |
 "custom"), `spacing_deg`, `use_end_frames=False`, `stride=1`,
-`x_positive: "right" | "left" | None`, `flip_y=False`, `scale`, `stage`.
+`x_positive: "right" | "left" | None`, `flip_y=False`, `scale`, `stage`,
+`smoothing` (λ in s⁴, default 1e-3), `slice_mm` (default 3).
 
 Construction and angles
 - `Session.from_paths(paths, spacing_deg=None)`: absolute paths, sorted by
@@ -193,69 +251,124 @@ Frames and slices (setters validate and raise `ValueError`; return clicks remove
   `set_use_end_frames(bool) -> int`, `set_stride(n)`.
 - `available_length(i)`: `end - start + 1` if `use_end_frames` else
   `frame_count - start`; `None` if undetermined.
-- `common_length() -> int | None`: L = min of `available_length`, None until all
-  are determined. `limiting_videos() -> list[int]`.
+- `common_length() -> int | None`: L = max of `available_length` with end
+  frames (longest marked breath), min without; None until all are determined.
+  `limiting_videos() -> list[int]`: the videos whose length equals L.
+- `data_length(i)`: slice indices [0, n) that exist in video i's file
+  (min(L, frame_count − start)); k ≥ n is no data.
 - `video_frame(i, k) -> int` = start + k.
-- `required_indices() -> list[int]`: 0, stride, 2·stride, … plus L−1.
+- `grid_indices(i=None)`: 0, stride, 2·stride, … plus the last frame, over
+  [0, L) or video i's data.
+- `required_indices(i=None)`: without i the grid over [0, L); with i the
+  two-pass set (docstring: grid ∪ transition cells between disagreeing grid
+  frames ∪ gaps between disagreeing consecutive labels with no grid frame
+  between).
+- `resolved_states(i)`: per k in [0, L) a position (x, y) (clicked or
+  interpolated), `HIDDEN`, `UNKNOWN` or `NO_DATA`.
+- `frames_without_position(videos=None)`, `second_pass(i)` (missing frames once
+  the grid is labelled).
 
 Clicks and progress
-- `set_click(i, k, px, py)` (`IndexError` if k ∉ [0, L)), `remove_click(i, k) -> bool`,
-  `clear_clicks(i=None) -> int`.
+- `set_click(i, k, px, py)` (clears a hidden mark), `set_hidden(i, k)` (clears a
+  click; `ValueError` for k = 0); both `IndexError` if k ∉ [0, data_length(i)).
+  `remove_click`, `remove_hidden`, `get_mark(i, k) -> (x, y) | HIDDEN | None`,
+  `set_mark(i, k, m)`, `marks(i)`, `clear_clicks(i=None) -> int` (both kinds).
+- `is_frame_done(i, k)`: clicked or hidden; `missing_clicks`, `is_video_complete`,
+  `click_progress` and the Click page's advance all go through it.
 - `missing_clicks(i) -> list[int]`, `is_video_complete(i)`,
   `complete_videos() -> list[int]`, `next_missing(i, after=-1) -> int | None`
-  (wraps), `click_progress() -> (done, total)` over required indices.
+  (wraps, so the second pass follows the grid), `next_missing_pick(i, after=-1)
+  -> (video, k) | None` (video i first, then the following videos, wrapping),
+  `click_progress() -> (done, total)` summed over each video's required set.
+- Feature width: `set_width(i, p1, p2)`, `measured_widths()`,
+  `feature_width_px_at(angle)` (measured widths interpolated over angle with
+  period 180°, linearly between the nearest measured angles; one measured
+  video → constant; none → 5 mm), `half_extent_px(i)` = h_i (below).
 - `problems() -> list[str]`: what is still missing before export.
 
 Invalidation rules
-- Changing a start frame clears that video's clicks.
-- Anything that shrinks L (end change, enabling ends, a later start) drops
-  clicks with k ≥ L in every video. Clicks with k < L stay (their frame is unchanged).
-- Changing the stride clears nothing; off-stride clicks are kept and used as
-  interpolation knots.
+- Clicks and hidden marks follow the same rules. Changing a start frame clears
+  that video's labels and its feature width.
+- Anything that shrinks L or a video's data (end change, enabling ends, a later
+  start, a shorter decoded file) drops labels with k ≥ data_length(i). Labels with
+  smaller k stay (their frame is unchanged). The dry runs count both kinds.
+- Changing the stride clears nothing; off-stride labels are kept and used as
+  knots.
 - Dry runs for confirmation dialogs: `clicks_cleared_by_start(i, frame)`,
   `clicks_cleared_by_length(i=None, end=None, use_end_frames=None)`.
 
 Persistence
-- `save(path)`: atomic JSON (`version: 1`). Each video stores its absolute path
-  and a path relative to the session file.
+- `save(path)`: atomic JSON (`version: 2`: adds per-video `hidden` and `width`,
+  and `smoothing`, `slice_mm`; version-1 files load with none / defaults). Each
+  video stores its absolute path and a path relative to the session file.
 - `Session.load(path)`: missing absolute paths fall back to the relative path.
   `ValueError` for newer versions. `missing_files() -> list[int]`.
 - `to_dict(base_dir=None)`, `Session.from_dict(d, base_dir=None)`.
 
 ### `pigmotion.fusion`
 
-- `interpolate_track(clicks, L) -> (L, 2)`: linear between all clicks in
-  range, NaN outside [first, last] click.
-- `fuse_session(session, include_incomplete=False, min_angle_sep_deg=1.0) -> FusionResult`:
-  only videos with every required index clicked contribute (unless
-  `include_incomplete`). fps = median of the videos' fps. Raises `ValueError`
-  if L is undetermined.
-- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, fps=30.0, mm_per_px=None, min_angle_sep_deg=1.0, names=None) -> FusionResult`:
-  NaN means no data. A video contributes at k if it has data at k and at 0.
-  - uᵢ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢ = pyᵢ(k) − pyᵢ(0).
-  - z = mean of wᵢ; (x, y) = least squares of uᵢ = aᵢ·(x, y) per k.
-  - Undetermined → NaN: no data at k → x, y, z NaN. Axes spanning less than
-    `min_angle_sep_deg` (one video, or e.g. 0° and 180°) → x only if that axis
-    is the x axis, y only if it is the y axis, otherwise x and y NaN; z still set.
-- `lateral_axes(angles_deg, flip_y) -> (V, 2)`, `displacements(tracks, x_sign) -> (u, w)`,
-  `session_tracks(session, include_incomplete=False) -> (V, L, 2)`.
+Smoothed whole-breath fit. Per video i: lateral axis aᵢ = (cos θᵢ, sin θᵢ)
+(`flip_y` → (cos θᵢ, −sin θᵢ)), in-plane normal nᵢ = aᵢ rotated by +90°;
+V_k = videos whose resolved state at k is a position (clicked or
+interpolated); uᵢₖ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢₖ = pyᵢ(k) − pyᵢ(0).
 
-`@dataclass FusionResult`: `frames (L,)`, `t_s (L,)` = k/fps, `xyz_px (L, 3)`,
-`xyz_mm (L, 3) | None`, `mm_per_px`, `fps`, `angles_deg (V,)`, `used (V,) bool`,
-`tracks_px (V, L, 2)`, `u_px`, `w_px (V, L)`, `lateral_residual_px (V, L)`
-(uᵢ − aᵢ·(x, y)), `depth_deviation_px (V, L)` (wᵢ − z), `lateral_rms_px`,
-`depth_rms_px (V,)` (NaN for unused videos), `overall_lateral_rms_px`,
-`overall_depth_rms_px`, `n_views (L,)`, `x_sign`, `flip_y`, `names`;
-`length`, `summary() -> dict`. Lateral residuals are 0 by construction with
-≤ 2 views (n − 2 degrees of freedom), so they only measure pick noise with ≥ 3 views.
+    x/y:  min over p_k = (x_k, y_k), p_0 = 0 (eliminated, not a weight)
+          Σ_k Σ_{i∈V_k} (aᵢ·p_k − uᵢₖ)²  +  Σ_k Σ_{i∈V_k} μᵢ (nᵢ·p_k)²  +  λ Σ_k |p_{k+1} − 2p_k + p_{k−1}|²
+    z:    min Σ_k Σ_{i∈V_k} (z_k − wᵢₖ)²  +  λ Σ_k (z_{k+1} − 2z_k + z_{k−1})²,   z_0 = 0
+
+- **λ** = `smoothing` · fps⁴, `smoothing` in s⁴ (session, default 1e-3; the
+  Results slider is log scale 1e-6–1). Writing the objective as integrals over
+  time (∫ data dt + λ_c ∫|p''|² dt) and discretising gives λ = λ_c·fps⁴, so one
+  value smooths the same in seconds at any frame rate (cutoff ≈
+  (n_views/λ_c)^¼ / 2π Hz; 1e-3 → ≈ 0.9 Hz with one view). On the synthetic demo
+  1e-3 keeps the breath amplitude within 2 % (worst axis 1.5 % with hidden
+  stretches) while cutting pick noise 2–5×.
+- **μᵢ** = (σ / hᵢ)², clamped to [1e-4, 1]: "a video that sees the feature has
+  it within hᵢ of its plane". σ = pick noise: the lateral data-term RMS of a
+  first pass with σ = 3 px (needs ≥ 20 residuals, clamped to 0.2–20 px; else 3 px).
+- **hᵢ** = √((w(θᵢ + 90°)/2)² + (slice/2)²): half the feature width seen
+  perpendicular to video i's plane (measured widths interpolated over angle; 5 mm
+  if none measured) combined with half the slice thickness (`slice_mm`, default
+  3 mm). mm → px with the scale, or 0.2 mm/px without one. Defaults: h ≈ 14.6 px.
+- **Bridged** frames: no video sees the feature (V_k empty). The smoothness term
+  carries the path through (cubic through gaps, linear past the ends, so it keeps
+  the entry velocity); they are flagged (`bridged`, `n_views` = 0), drawn dashed
+  and listed in the checklist. Not a blocker.
+- Solved densely with numpy (≈ 1.5 ms for the 9-video demo, L = 131); with λ = 0
+  frame by frame (pseudo-inverse); singular systems (e.g. λ = 0 and one view, or
+  gaps) give the minimum-norm solution, never an exception. One view gives its
+  in-plane point u·a. λ = 0 and μ = 0 is plain per-frame least squares.
+
+- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, fps=30.0, mm_per_px=None, names=None, smoothing=1e-3, half_extent_px=None, sigma_px=None, mu=None) -> FusionResult`:
+  NaN = no position. A video has a position at k if its track is finite at k
+  and at 0. `mu` overrides μ (unclamped, no first pass); `sigma_px` fixes σ.
+- `fuse_session(session, include_incomplete=False, **overrides)`: only complete
+  videos contribute (unless `include_incomplete`); tracks are
+  `Session.resolved_states`; λ and hᵢ from the session. fps = median of the
+  videos' fps. Raises `ValueError` if L is undetermined.
+- `session_tracks`, `interpolate_track(clicks, L)` (clicks only), `lateral_axes`,
+  `displacements`.
+
+`@dataclass FusionResult`: `frames`, `t_s`, `xyz_px (L, 3)` (NaN only when no
+video is used), `xyz_mm`, `mm_per_px`, `fps`, `angles_deg`, `used`, `tracks_px`,
+`u_px`, `w_px`, `lateral_residual_px` (aᵢ·p − u) and `depth_residual_px` (z − w)
+(V, L) where the video sees the feature (k ≥ 1), `lateral_rms_px`,
+`depth_rms_px`, `overall_*`, `n_views`, `bridged`, `mu`, `half_extent_px`,
+`sigma_px`, `sigma_measured`, `smoothing`, `method` ("smoothed-fit");
+`bridged_frames()`, `summary()`.
 
 ### `pigmotion.export`
 
 - `export(session, result, csv_path) -> (csv_path, json_path)`: writes
   `name.csv` and `name.json` (both atomic).
-- `write_csv(result, path)`: columns `frame, t_s, x_px, y_px, z_px` plus
-  `x_mm, y_mm, z_mm` when a scale is set; NaN → empty cell.
-- `write_metadata_json(session, result, path)`: per-video name, path, angle,
-  start/end, clicks, used flag; L, stride, required indices, fps; sign
-  conventions; scale; residual summary; and the full `session` dict, so
+- `write_csv(result, path)`: columns `frame, t_s, x_px, y_px, z_px`, plus
+  `x_mm, y_mm, z_mm` when a scale is set, then `n_views` (videos seeing the
+  feature; 0 = bridged); NaN → empty cell.
+- `write_metadata_json(session, result, path)` (`version: 2`): per-video name,
+  path, angle, start/end, clicks, `hidden`, `required_indices`, `data_length`,
+  `position_frames`, `feature_width_px`, used flag; L, stride, `grid_indices`,
+  fps; `fusion` (method, `smoothing_s4`, `lambda_per_frame`, `slice_mm`,
+  `sigma_px`, `sigma_measured`, per-video `half_extent_px` and `mu`,
+  `feature_width_measured`, the formulas); sign conventions; scale; residual
+  summary (incl. `bridged_frames`); and the full `session` dict, so
   `fuse_session(Session.from_dict(d["session"]))` reproduces the trajectory.

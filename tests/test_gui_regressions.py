@@ -85,7 +85,7 @@ def test_B1_undo_history_dropped_after_start_change(win, tmp_path, answers):
     answers.queue.append(True)                      # "Move start and discard 1 clicks"
     QTest.keyClick(sp.view, Qt.Key_M)
     assert s.videos[0].start == DEMO_STARTS[0] + 1 and s.videos[0].clicks == {}
-    assert "start frame 14 → frame 15" in answers.log[0][1] and "1 click" in answers.log[0][1]
+    assert "start frame 14 → frame 15" in answers.log[0][1] and "1 frame label" in answers.log[0][1]
     win.goto(Stage.CLICK)
     cp.go(cp.seq.index((0, 0)))
     settle(win, cp.canvas)
@@ -310,7 +310,7 @@ def test_B13_export_caveats(win, tmp_path, answers):
     cav = rp.export_caveats()
     assert cav[0].startswith("Only 1 of 3 videos are fused (000_cropped.mp4)")
     assert "020_cropped.mp4, 040_cropped.mp4" in cav[0]
-    assert "One of x / y is undetermined" in cav[1]       # a lone 0° video gives x, not y
+    assert len(cav) == 1                                  # a lone 0° video gives its in-plane x/y: no caveat
     assert "Fused from 1 of 3 videos: 0°" in rp.used_lbl.text()
     # the button path (asks, Cancel writes nothing) is test_fixround_review::test_B13_export_button_...
 
@@ -386,7 +386,7 @@ def test_C6_offgrid_clicks_reported_and_deletable(win, tmp_path, answers):
     cp.stride.setValue(2)                           # required 0, 2, 4, ... -> k=1 is off-grid
     pump(5)
     assert cp.offgrid() == {0: [1]}
-    assert cp.offgrid_lbl.text() == "1 extra off-grid click (still used for interpolation)"
+    assert cp.offgrid_lbl.text() == "1 extra off-grid label (still used for the trajectory)"
     assert cp.offgrid_btn.isVisible()
     answers.queue.append(True)
     cp.offgrid_btn.click()
@@ -399,14 +399,15 @@ def test_C7_C8_results_before_orientation_and_single_video_rms(win, tmp_path):
     s, cp = _to_click(win, tmp_path)
     click_videos(win, [0])
     wait_until(lambda: cp.result is not None and int(cp.result.used.sum()) == 1, 5, "live fusion")
-    assert cp.table_values()[0] == ("✓", "—", "—")  # one view: depth residual is 0 by construction
+    done, lat, dep = cp.table_values()[0]           # one view: fit residuals still measure pick noise
+    assert done == "✓" and 0 < float(lat) < 3 and 0 < float(dep) < 3
     win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     assert rp.banner.isVisible() and "x/y sign provisional" in rp.banner.text()
     m = rp.model
     assert [m.headerData(c, Qt.Horizontal) for c in range(5)] == ["frame", "t (s)", "x (px)*", "y (px)*", "z (px)"]
-    assert rp.res_table.item(0, 2).text() == "—"
-    assert "needs ≥2 videos" in rp.res_lbl.text()
+    assert rp.res_table.item(0, 2).text() == dep
+    assert rp.res_lbl.text().startswith("Overall lateral")
     assert not rp.export_btn.isEnabled() and "+x direction not labelled" in rp.block_lbl.text()
     win.pages[Stage.ORIENT].set_side("right")
     win.goto(Stage.EXPORT)
@@ -561,7 +562,7 @@ def test_D2_end_pick_inline_reason_and_provisional_length(win, tmp_path, answers
     ep = win.pages[Stage.END]
     ep._choice_changed("pick")
     mark_ends(win, [0, 1])                           # ends 14+118=132, 31+124=155 -> lengths 119, 125
-    assert ep.length_text().startswith("Provisional L = 119 frames (3.97 s) from 2 of 3 ends")
+    assert ep.length_text() == "Provisional L = 125 frames (4.17 s) from 2 of 3 ends · longest breath: 20°"
     ep.load(2)
     assert ep.pos == 6 + 122 - 1                     # playhead starts at median(119, 125) frames in
     ep.seek(3)                                       # before start 6
@@ -572,7 +573,8 @@ def test_D2_end_pick_inline_reason_and_provisional_length(win, tmp_path, answers
     ep.seek(6 + 40 - 1)                              # 40 frames < 0.6 * 122
     settle(win, ep.view)
     assert ep.mark_btn.isEnabled() and ep.warn_lbl.text() == \
-        "Ending here keeps 40 frames (others ~122); every slice would be cut to 40."
+        ("Ending here gives 40 frames (others ~122). Is this the last exhalation? "
+         "(This video would then play past its end to the longest breath.)")
 
 
 @needs_videos

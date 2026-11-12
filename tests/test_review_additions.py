@@ -15,6 +15,7 @@ from pigmotion.fusion import fuse, fuse_session, interpolate_track
 from pigmotion.session import Session, VideoEntry
 
 C45 = math.sqrt(0.5)
+LS = dict(smoothing=0.0, mu=0.0)   # plain per-frame least squares (fusion.py: lam = 0, no out-of-plane term)
 
 
 def _two_frame(*per_video):
@@ -41,11 +42,11 @@ def test_signs_single_views_by_hand():
     # 0 deg video, feature 4 px image-right and 3 px down
     r = fuse(_two_frame((4, 3)), [0.0])
     assert r.xyz_px[1, 0] == pytest.approx(4.0) and r.xyz_px[1, 2] == pytest.approx(3.0)
-    assert np.isnan(r.xyz_px[1, 1])
+    assert r.xyz_px[1, 1] == pytest.approx(0.0, abs=1e-12)        # one view: its in-plane point
     assert fuse(_two_frame((4, 3)), [0.0], x_sign=-1).xyz_px[1, 0] == pytest.approx(-4.0)
-    # 90 deg video, image-right -> +y; flipped -> -y; x undetermined
+    # 90 deg video, image-right -> +y; flipped -> -y
     r = fuse(_two_frame((4, 3)), [90.0])
-    assert np.isnan(r.xyz_px[1, 0]) and r.xyz_px[1, 1] == pytest.approx(4.0)
+    assert r.xyz_px[1, 0] == pytest.approx(0.0, abs=1e-12) and r.xyz_px[1, 1] == pytest.approx(4.0)
     assert fuse(_two_frame((4, 3)), [90.0], flip_y=True).xyz_px[1, 1] == pytest.approx(-4.0)
     # 180 deg: image-right is -x;  270 deg: image-right is -y (unflipped)
     assert fuse(_two_frame((4, 0)), [180.0]).xyz_px[1, 0] == pytest.approx(-4.0)
@@ -64,7 +65,7 @@ def test_signs_through_session(x_positive, flip_y, expect):
     for k in range(5):
         s.set_click(0, k, 50 + k, 60 + k / 2)
         s.set_click(1, k, 80 + 7 * k / 4, 90 + k / 2)
-    r = fuse_session(s)
+    r = fuse_session(s, **LS)
     np.testing.assert_allclose(r.xyz_px[4], [*expect, 2.0], atol=1e-12)
 
 
@@ -73,42 +74,43 @@ def test_signs_through_session(x_positive, flip_y, expect):
 def test_z_is_mean_of_views():
     r = fuse(_two_frame((0, 1), (0, 2), (0, 6)), [0.0, 60.0, 120.0])
     assert r.xyz_px[1, 2] == pytest.approx(3.0)
-    np.testing.assert_allclose(r.depth_deviation_px[:, 1], [-2, -1, 3])
-    np.testing.assert_allclose(r.depth_rms_px, np.sqrt([4 / 2, 1 / 2, 9 / 2]))  # k=0 deviation is 0
+    np.testing.assert_allclose(r.depth_residual_px[:, 1], [2, 1, -3])          # z - w
+    np.testing.assert_allclose(r.depth_rms_px, [2, 1, 3])                     # k=0 (0 by construction) left out
 
 
 def test_lateral_least_squares_by_hand():
     # views 0, 90, 45 with u = 1, 2, 3: N = [[1.5, .5], [.5, 1.5]], b = [1 + 3c, 2 + 3c]
-    r = fuse(_two_frame((1, 0), (2, 0), (3, 0)), [0.0, 90.0, 45.0])
+    r = fuse(_two_frame((1, 0), (2, 0), (3, 0)), [0.0, 90.0, 45.0], **LS)
     b = np.array([1 + 3 * C45, 2 + 3 * C45])
     x = (1.5 * b[0] - 0.5 * b[1]) / 2
     y = (-0.5 * b[0] + 1.5 * b[1]) / 2
     np.testing.assert_allclose(r.xyz_px[1, :2], [x, y], atol=1e-12)     # 1.31066, 2.31066
     np.testing.assert_allclose(r.lateral_residual_px[:, 1],
-                               [1 - x, 2 - y, 3 - C45 * (x + y)], atol=1e-12)
+                               [x - 1, y - 2, C45 * (x + y) - 3], atol=1e-12)      # a.p - u
 
 
 def test_angles_above_180_and_nonuniform():
     x, y = 3.0, -4.0
     ang = [0.0, 90.0, 200.0, 300.0, 333.0]
     u = [x * math.cos(math.radians(a)) + y * math.sin(math.radians(a)) for a in ang]
-    r = fuse(_two_frame(*[(ui, 1.5) for ui in u]), ang)
+    r = fuse(_two_frame(*[(ui, 1.5) for ui in u]), ang, **LS)
     np.testing.assert_allclose(r.xyz_px[1], [x, y, 1.5], atol=1e-12)
 
 
 def test_duplicate_and_opposite_angles():
-    # 0, 0, 180 are collinear along x; consistent picks give x and no y
-    r = fuse(_two_frame((5, 0), (5, 0), (-5, 0)), [0.0, 0.0, 180.0])
-    assert r.xyz_px[1, 0] == pytest.approx(5.0) and np.isnan(r.xyz_px[1, 1])
+    # 0, 0, 180 are collinear along x; consistent picks give x, and y = 0 (minimum norm / out-of-plane term)
+    for kw in (LS, {}):
+        r = fuse(_two_frame((5, 0), (5, 0), (-5, 0)), [0.0, 0.0, 180.0], **kw)
+        assert r.xyz_px[1, 0] == pytest.approx(5.0) and r.xyz_px[1, 1] == pytest.approx(0.0, abs=1e-12)
 
 
-def test_min_angle_sep():
+def test_nearly_parallel_axes():
+    # was: min_angle_sep_deg made these NaN; the fit never needs a cut-off (least squares solves them exactly)
     tr = _two_frame((5, 0), (5, 0))
-    assert np.isnan(fuse(tr, [0.0, 0.5]).xyz_px[1, :2]).all()           # default 1 deg
-    r = fuse(tr, [0.0, 0.5], min_angle_sep_deg=0.1)
+    r = fuse(tr, [0.0, 0.5], **LS)
     assert r.xyz_px[1, 0] == pytest.approx(5.0)
     assert r.xyz_px[1, 1] == pytest.approx(5 * (1 - math.cos(math.radians(0.5))) / math.sin(math.radians(0.5)))
-    assert np.isfinite(fuse(tr, [0.0, 1.5]).xyz_px[1, :2]).all()
+    assert np.isfinite(fuse(tr, [0.0, 0.5]).xyz_px).all()
 
 
 def test_noise_scales_like_sigma_over_sqrt_n():
@@ -120,7 +122,7 @@ def test_noise_scales_like_sigma_over_sqrt_n():
     ang = np.arange(N) * 180 / N
     tr = rng.normal(0, s, (N, L, 2))
     tr[:, 0] = 0
-    rms = np.sqrt(np.mean(fuse(tr, ang).xyz_px[1:] ** 2, axis=0))
+    rms = np.sqrt(np.mean(fuse(tr, ang, **LS).xyz_px[1:] ** 2, axis=0))
     np.testing.assert_allclose(rms, [s * math.sqrt(2 / 9)] * 2 + [s / 3], rtol=0.03)
 
 
@@ -143,7 +145,7 @@ def test_interpolation_uses_true_knot_spacing_with_off_stride_click():
     assert s.required_indices() == [0, 5, 6]
     for k, px in [(0, 0.0), (1, 10.0), (5, 14.0), (6, 14.0)]:   # k=1 is an extra click
         s.set_click(0, k, 100 + px, 0)
-    r = fuse_session(s)
+    r = fuse_session(s, smoothing=0.0)
     np.testing.assert_allclose(r.xyz_px[:, 0], [0, 10, 11, 12, 13, 14, 14])
 
 
@@ -165,7 +167,9 @@ def test_common_length_by_hand():
     s.set_end(1, 49)
     s.set_use_end_frames(True)
     assert [s.available_length(i) for i in range(2)] == [10, 5]   # 10..19 inclusive, 45..49
-    assert s.video_frame(1, s.common_length() - 1) == 49          # last slice is the end frame
+    assert s.common_length() == 10                                 # longest marked breath
+    assert s.video_frame(0, s.common_length() - 1) == 19           # last slice is its end frame
+    assert s.data_length(1) == 5 and s.video_frame(1, s.data_length(1) - 1) == 49   # then its file ends
 
 
 def test_next_missing_wraps():
@@ -267,12 +271,12 @@ def test_export_distinct_axes_and_metadata(tmp_path):
             s.set_click(i, k, 300 + xyz[k, 0] * math.cos(t) + xyz[k, 1] * math.sin(t), 400 + xyz[k, 2])
     s.videos[1].end = 19
     s.scale.p1, s.scale.p2, s.scale.mm = (10.0, 10.0), (13.0, 14.0), 2.0   # 5 px -> 0.4 mm/px
-    r = fuse_session(s)
+    r = fuse_session(s, **LS)
     c, j = export(s, r, tmp_path / "out.csv")
     rows = list(csv.DictReader(c.open()))
     assert len(rows) == 3
     for k, row in enumerate(rows):
-        assert int(row["frame"]) == k and float(row["t_s"]) == pytest.approx(k / 25.0)
+        assert int(row["frame"]) == k and float(row["t_s"]) == pytest.approx(k / 25.0) and row["n_views"] == "3"
         got_px = [float(row[c]) for c in ("x_px", "y_px", "z_px")]
         got_mm = [float(row[c]) for c in ("x_mm", "y_mm", "z_mm")]
         np.testing.assert_allclose(got_px, xyz[k], atol=1e-5)
@@ -282,7 +286,7 @@ def test_export_distinct_axes_and_metadata(tmp_path):
     assert [v["used_in_fusion"] for v in d["videos"]] == [True, True, True]
     assert d["videos"][1]["end"] is None            # ends disabled -> not reported
     assert d["fps"] == 25.0
-    r2 = fuse_session(Session.from_dict(d["session"]))
+    r2 = fuse_session(Session.from_dict(d["session"]), **LS)
     np.testing.assert_allclose(r2.xyz_mm, r.xyz_mm)
 
 

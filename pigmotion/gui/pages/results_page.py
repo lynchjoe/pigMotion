@@ -3,24 +3,34 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QMessageBox, QTableView,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView, QMessageBox,
+                               QSlider, QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ...export import csv_columns, export
 from ...fusion import FusionResult, fuse_session
-from ...session import Stage
+from ...session import DEFAULT_FEATURE_WIDTH_MM, Stage
 from .. import theme, widgets
 from ..plots import PathPlot, TracePlot
+from ..view3d import Trajectory3DPanel
 from ..widgets import button, card, label
 from .base import Page
 
+LOG_LAMBDA = (-6.0, 0.0, 0.05)    # smoothing slider: log10(s^4) range and step
+
+
+def lambda_text(v: float) -> str:
+    m, e = f"{v:.1e}".split("e")
+    return f"{float(m):g}e{int(e)} s⁴"
+
+
 HEADER = {"frame": "frame", "t_s": "t (s)", "x_px": "x (px)", "y_px": "y (px)", "z_px": "z (px)",
-          "x_mm": "x (mm)", "y_mm": "y (mm)", "z_mm": "z (mm)"}
+          "x_mm": "x (mm)", "y_mm": "y (mm)", "z_mm": "z (mm)", "n_views": "views"}
 
 
 class ResultModel(QAbstractTableModel):
@@ -51,17 +61,20 @@ class ResultModel(QAbstractTableModel):
             return HEADER[c] + ("*" if self.provisional and c[0] in "xy" else "")
         if role == Qt.ToolTipRole and self.provisional and c[0] in "xy":
             return "Sign provisional until +x is labelled on the Orientation step"
+        if role == Qt.ToolTipRole and c == "n_views":
+            return "Fused videos with the feature visible (clicked or interpolated); 0 = bridged by smoothing"
         return None
 
     def value(self, row: int, col: int) -> float:
-        r = self.r
-        if col == 0:
+        r, c = self.r, self.cols[col]
+        if c == "frame":
             return float(r.frames[row])
-        if col == 1:
+        if c == "t_s":
             return float(r.t_s[row])
-        if col < 5:
-            return float(r.xyz_px[row, col - 2])
-        return float(r.xyz_mm[row, col - 5])
+        if c == "n_views":
+            return float(r.n_views[row])
+        xyz = r.xyz_px if c.endswith("_px") else r.xyz_mm
+        return float(xyz[row, "xyz".index(c[0])])
 
     def data(self, ix, role=Qt.DisplayRole):
         if role == Qt.TextAlignmentRole:
@@ -72,11 +85,35 @@ class ResultModel(QAbstractTableModel):
         if not np.isfinite(v):
             return "—"
         c = ix.column()
-        if c == 0:
+        name = self.cols[c]
+        if name in ("frame", "n_views"):
             return f"{int(v)}"
-        nd = 2 if 1 < c < 5 else 3
+        nd = 3 if name.endswith("_mm") or name == "t_s" else 2
         txt = f"{v:.{nd}f}"
         return txt[1:] if txt.startswith("-") and float(txt) == 0 else txt   # no "-0.00"
+
+
+def _ranges(ks: list[int], most: int = 4) -> str:
+    """[3, 4, 5, 9] -> "3–5, 9" (first `most` runs, then "…")."""
+    runs: list[list[int]] = []
+    for k in ks:
+        if runs and k == runs[-1][1] + 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    txt = [f"{a}" if a == b else f"{a}–{b}" for a, b in runs[:most]]
+    return ", ".join(txt) + (", …" if len(runs) > most else "")
+
+
+class _ResultTable(QTableView):
+    """Columns are sized per result (ResultsPage.refresh); only the stretched last one must follow resizes,
+    or it keeps the width it was stretched to in a wider window."""
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        n = self.model().columnCount() if self.model() is not None else 0
+        if n:
+            self.resizeColumnToContents(n - 1)
 
 
 class ResultsPage(Page):
@@ -106,16 +143,53 @@ class ResultsPage(Page):
         self.used_lbl = label("", "small", wrap=True)
         left.addWidget(self.used_lbl)
         self.model = ResultModel()
-        self.table = QTableView()
+        self.table = _ResultTable()
         self.table.setModel(self.model)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        # sized once per new result (refresh): ResizeToContents re-measured every cell on each restyle (~0.5 s
+        # per theme toggle with L ~ 230)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table.selectionModel().currentRowChanged.connect(lambda cur, _: self.set_frame(cur.row()))
         left.addWidget(self.table, 1)
+        fc, fl = card(None, margins=10, spacing=4)
+        fh = QHBoxLayout()
+        fh.addWidget(label("Smoothing", "h2"))
+        fh.addStretch(1)
+        self.lam_lbl = label("", "readout")
+        fh.addWidget(self.lam_lbl)
+        fl.addLayout(fh)
+        self.lam = QSlider(Qt.Horizontal)
+        lo, hi, st = LOG_LAMBDA
+        self.lam.setRange(round(lo / st), round(hi / st))
+        self.lam.setToolTip("λ (log scale): weight of the trajectory's curvature against the clicks. Larger = "
+                            "smoother; the default keeps a breath's amplitude within 2 %.")
+        self.lam.valueChanged.connect(self._lam_moved)
+        fl.addWidget(self.lam)
+        sr = QHBoxLayout()
+        sr.addWidget(label("Slice thickness", "small"))
+        self.slice = QDoubleSpinBox()
+        self.slice.setRange(0.0, 30.0)
+        self.slice.setSingleStep(0.5)
+        self.slice.setDecimals(1)
+        self.slice.setSuffix(" mm")
+        self.slice.setToolTip("Elevational slice thickness: with the feature width it sets how far out of a "
+                              "video's plane the feature may be while that video still sees it")
+        self.slice.valueChanged.connect(self._slice_changed)
+        sr.addWidget(self.slice)
+        sr.addStretch(1)
+        self.sigma_lbl = label("", "small")
+        sr.addWidget(self.sigma_lbl)
+        fl.addLayout(sr)
+        left.addWidget(fc)
+        self._refuse = QTimer(self)
+        self._refuse.setSingleShot(True)
+        self._refuse.setInterval(60)
+        self._refuse.timeout.connect(lambda: self.ctrl.commit("fusion"))
         brow = QHBoxLayout()
         self.export_btn = button("Export CSV…", accent=True, big=True)
         self.export_btn.clicked.connect(self._export_dialog)
@@ -141,26 +215,37 @@ class ResultsPage(Page):
         right = QVBoxLayout()
         right.setSpacing(10)
         pc, pl = card(None, margins=10, spacing=6)
-        pl.addWidget(label("Trajectory", "h2"))
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        plots = QWidget()
+        pv = QVBoxLayout(plots)
+        pv.setContentsMargins(0, 6, 0, 0)
         self.trace = TracePlot()
-        self.trace.setMinimumHeight(110)
-        pl.addWidget(self.trace, 3)
+        self.trace.setMinimumHeight(120)
+        pv.addWidget(self.trace, 3)
         prow = QHBoxLayout()
         self.xy = PathPlot("x", "y")
         self.xz = PathPlot("x", "z", b_down=True)
         self.yz = PathPlot("y", "z", b_down=True)
         for w in (self.xy, self.xz, self.yz):
-            w.setMinimumHeight(110)
+            w.setMinimumHeight(96)
             prow.addWidget(w)
-        pl.addLayout(prow, 3)
+        pv.addLayout(prow, 3)
+        self.tabs.addTab(plots, "Plots")
+        self.view3d = Trajectory3DPanel()
+        self.view3d.view.frameChanged.connect(self._frame_from_3d)
+        self.tabs.addTab(self.view3d, "3D")
+        pl.addWidget(self.tabs, 1)
         right.addWidget(pc, 3)
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
-        rc, rl = card("Residuals (pick noise, px)")
+        rc, rl = card("Fit residuals (pick noise, px)")
         self.res_lbl = label("", "small", wrap=True)
         rl.addWidget(self.res_lbl)
         self.res_table = QTableWidget(0, 3)
         self.res_table.setHorizontalHeaderLabels(["Video", "Lateral", "Depth"])
+        self.res_table.setToolTip("RMS of the fit's data-term residuals over the frames where each video sees the "
+                                  "feature:\nlateral a·p − u, depth z − w.")
         self.res_table.verticalHeader().setVisible(False)
         self.res_table.verticalHeader().setDefaultSectionSize(20)
         self.res_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -191,7 +276,45 @@ class ResultsPage(Page):
 
     def enter(self) -> None:
         self.export_lbl.setText("")
+        self._show_settings()
         self.refresh("enter")
+
+    def _show_settings(self) -> None:
+        s = self.s
+        lo, hi, st = LOG_LAMBDA
+        for w, v in ((self.lam, round(min(max(math.log10(max(s.smoothing, 1e-12)), lo), hi) / st)),
+                     (self.slice, s.slice_mm)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self.lam_lbl.setText(lambda_text(s.smoothing))
+
+    def _lam_moved(self, v: int) -> None:
+        self.s.smoothing = 10 ** (v * LOG_LAMBDA[2])
+        self.lam_lbl.setText(lambda_text(self.s.smoothing))
+        self._refuse.start()                    # debounced re-fuse while dragging
+
+    def _slice_changed(self, v: float) -> None:
+        self.s.slice_mm = float(v)
+        self._refuse.start()
+
+    def set_frame(self, k: int) -> None:
+        """Current frame for the trace cursor, path markers and 3D marker (table row selection)."""
+        r = self.result
+        if r is None or not 0 <= k < r.length:
+            return
+        self.trace.cursor = k
+        self.trace.update()
+        for w in (self.xy, self.xz, self.yz):
+            w.current = k
+            w.update()
+        if self.view3d.view.frame != k:
+            self.view3d.view.set_frame(k)
+
+    def _frame_from_3d(self, k: int) -> None:
+        self.set_frame(k)
+        if not self.view3d.playing and self.table.currentIndex().row() != k:
+            self.table.selectRow(k)
 
     def blocking(self) -> list[tuple[str, Stage]]:
         s = self.s
@@ -199,7 +322,7 @@ class ResultsPage(Page):
         if s.common_length() is None:
             out.append(("start/end frames incomplete", Stage.START))
         elif not s.complete_videos():
-            out.append(("no video has every required frame clicked", Stage.CLICK))
+            out.append(("no video has every required frame labelled", Stage.CLICK))
         if s.x_positive is None:
             out.append(("+x direction not labelled", Stage.ORIENT))
         return out
@@ -210,13 +333,15 @@ class ResultsPage(Page):
     def refresh(self, tag: str) -> None:
         s = self.s
         t = theme.tokens()
-        try:
-            self.result = fuse_session(s) if s.common_length() else None
-        except ValueError:
-            self.result = None
-        r = self.result
         prov = s.x_positive is None
-        self.model.set_result(r, provisional=prov)
+        if tag != "theme":                  # a colour change leaves the numbers alone
+            try:
+                self.result = fuse_session(s) if s.common_length() else None
+            except ValueError:
+                self.result = None
+            self.model.set_result(self.result, provisional=prov)
+            self.table.resizeColumnsToContents()
+        r = self.result
         self.banner.setText(f"<b>x/y sign provisional</b> — {self._a(Stage.ORIENT, 'label +x on Orientation')} "
                             "before trusting x and y (marked *)." if prov else "")
         self.banner.setVisible(prov)
@@ -227,11 +352,22 @@ class ResultsPage(Page):
             xyz = r.xyz_mm if mm else r.xyz_px
             unit = "mm" if mm else "px"
             x, y, z = xyz.T
+            gaps = r.bridged_frames()
+            msg = "" if np.isfinite(xyz).any() else "No complete videos yet"
+            if gaps and not msg:
+                msg = f"{len(gaps)} frame{'s' if len(gaps) != 1 else ''} not seen in any video: bridged (dashed)"
+            cur = self.trace.cursor if self.trace.cursor is not None and self.trace.cursor < r.length else None
             self.trace.set_data(r.frames, [(f"x{star}", x, "x"), (f"y{star}", y, "y"), ("z (+deeper)", z, "z")], unit,
-                                message="" if np.isfinite(xyz).any() else "No complete videos yet")
+                                cursor=cur, message=msg, dashed=r.bridged)
             for w, a, b in ((self.xy, x, y), (self.xz, x, z), (self.yz, y, z)):
                 ok = np.isfinite(a).any() and np.isfinite(b).any()
-                w.set_data(a, b, unit, message="" if ok else "undetermined")
+                w.set_data(a, b, unit, cur, message="" if ok else "undetermined", dashed=r.bridged)
+            if tag != "theme":
+                self.view3d.set_data(xyz, r.bridged, np.isfinite(r.u_px), [v.angle_deg for v in s.videos],
+                                     s.flip_y, unit, r.fps)
+            self.sigma_lbl.setText(f"pick noise σ {r.sigma_px:.2f} px" + ("" if r.sigma_measured else " (default)"))
+            self.sigma_lbl.setToolTip("Used for the out-of-plane weights μᵢ = (σ / hᵢ)²: measured from the fit's "
+                                      "lateral residuals when there are enough, else the default")
             used = [i for i in range(len(s.videos)) if r.used[i]]
             self.summary_lbl.setText(f"L = {r.length} frames · {r.length / r.fps:.2f} s · "
                                      f"{'mm and px' if mm else 'px only'}")
@@ -246,14 +382,11 @@ class ResultsPage(Page):
                     return "—"
                 return f"{v:.2f}" + (" px" + (f" ({v * r.mm_per_px:.3f} mm)" if mm else "") if units else "")
             nu = len(used)
-            self.res_lbl.setText(
-                f"Overall lateral {f(r.overall_lateral_rms_px, nu >= 3)}"
-                + ("" if nu >= 3 else " (needs ≥3 videos)")
-                + f"  ·  depth {f(r.overall_depth_rms_px, nu >= 2)}" + ("" if nu >= 2 else " (needs ≥2 videos)"))
+            self.res_lbl.setText(f"Overall lateral {f(r.overall_lateral_rms_px)}  ·  depth {f(r.overall_depth_rms_px)}")
             self.res_table.setRowCount(nu)
             for row, i in enumerate(used):
-                for c, txt in enumerate((self.ctrl.angle_label(i), f(r.lateral_rms_px[i], nu >= 3, False),
-                                         f(r.depth_rms_px[i], nu >= 2, False))):
+                for c, txt in enumerate((self.ctrl.angle_label(i), f(r.lateral_rms_px[i], units=False),
+                                         f(r.depth_rms_px[i], units=False))):
                     it = QTableWidgetItem(txt)
                     it.setTextAlignment((Qt.AlignLeft if c == 0 else Qt.AlignRight) | Qt.AlignVCenter)
                     self.res_table.setItem(row, c, it)
@@ -261,6 +394,8 @@ class ResultsPage(Page):
             self.summary_lbl.setText("")
             self.used_lbl.setText("")
             self.res_lbl.setText("")
+            self.sigma_lbl.setText("")
+            self.view3d.set_data(np.zeros((0, 3)))
             for w in (self.trace, self.xy, self.xz, self.yz):
                 w.message = "No result yet"
                 w.update()
@@ -269,17 +404,25 @@ class ResultsPage(Page):
         ok_c, warn_c, bad_c = t["success"], t["warning"], t["danger"]
         L = s.common_length()
         comp = s.complete_videos()
+        gaps = r.bridged_frames() if r is not None else []
+        widths = s.measured_widths()
         items = [
             (L is not None, f"Synced slice: L = {L} frames" if L else "Start/end frames incomplete", bad_c, Stage.START),
-            (len(comp) == len(s.videos), f"{len(comp)} of {len(s.videos)} videos fully clicked"
+            (len(comp) == len(s.videos), f"{len(comp)} of {len(s.videos)} videos fully labelled"
              + ("" if len(comp) == len(s.videos) else " (incomplete ones are left out)"),
              bad_c if not comp else warn_c, Stage.CLICK),
+            (not gaps if comp else None, f"{len(gaps)} frame{'s' if len(gaps) != 1 else ''} not seen in any "
+             f"{'video' if len(comp) == len(s.videos) else 'fully labelled video'} ({_ranges(gaps)}) — values are bridged"
+             if gaps else "Every frame seen by at least one video", warn_c, Stage.CLICK),
             (s.x_positive is not None, f"+x = image {s.x_positive}" if s.x_positive else "+x not labelled",
              bad_c, Stage.ORIENT),
             (s.scale.mm_per_px is not None,
              f"Scale {s.scale.mm_per_px:.4f} mm/px" if s.scale.mm_per_px else "No scale: px columns only",
              warn_c, Stage.SCALE),
+            (bool(widths), f"Feature width measured in {len(widths)} of {len(s.videos)} videos" if widths else
+             f"Feature width not measured — using default ({DEFAULT_FEATURE_WIDTH_MM:g} mm)", warn_c, Stage.WIDTH),
         ]
+        items = [it for it in items if it[0] is not None]
         self.check_lbl.setText("<br>".join(
             f"<span style='color:{ok_c if ok else col}'>{'✓' if ok else ('✕' if col == bad_c else '!')}</span>"
             f"&nbsp; {txt if ok else self._a(st, txt)}" for ok, txt, col, st in items))
@@ -313,11 +456,10 @@ class ResultsPage(Page):
             used = [s.videos[i].name for i in range(len(s.videos)) if r.used[i]]
             out.append(f"Only {len(used)} of {len(s.videos)} videos are fused ({', '.join(used)}); "
                        f"left out as incomplete: {', '.join(excl)}.")
-        if not np.isfinite(r.xyz_px[:, :2]).any():
-            out.append("x and y are undetermined (need ≥2 fused videos at different angles): their columns "
-                       "will be empty.")
-        elif not np.isfinite(r.xyz_px[:, 1]).any() or not np.isfinite(r.xyz_px[:, 0]).any():
-            out.append("One of x / y is undetermined: that column will be empty.")
+        gaps = r.bridged_frames()
+        if gaps:
+            out.append(f"{len(gaps)} frame{'s' if len(gaps) != 1 else ''} ({_ranges(gaps)}) are not seen in any fused "
+                       "video: their values are bridged by the smoothing (n_views = 0 in the CSV).")
         return out
 
     def confirm_export(self) -> bool:

@@ -111,7 +111,17 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
         p.drawPolyline(QPolygonF([QPointF(12, 6), QPointF(18, 12), QPointF(12, 18)]))
 
 
+_CACHE: dict[tuple, QIcon] = {}
+
+
 def icon(name: str, color_key: str = "text", size: int = 24) -> QIcon:
+    key = (name, theme.tokens().get(color_key) or color_key, theme.tokens()["faint"], size)
+    if key not in _CACHE:
+        _CACHE[key] = _render(name, color_key, size)
+    return _CACHE[key]
+
+
+def _render(name: str, color_key: str, size: int) -> QIcon:
     ic = QIcon()
     for dpr in (1, 2):
         for mode, key in ((QIcon.Normal, color_key), (QIcon.Disabled, "faint")):

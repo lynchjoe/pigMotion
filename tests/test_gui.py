@@ -64,12 +64,14 @@ def test_full_walkthrough_exports_csv(win, tmp_path):
     win.goto(Stage.SCALE)
     win.pages[Stage.SCALE].set_points((1427.0, 147.0), (1427.0, 707.0), 10.0, "cm")
     assert s.scale.mm_per_px == pytest.approx(100 / 560)
+    # per-frame fit (no smoothing) with mu at its floor via a huge slice: ~1e-3 relative bias left
+    s.smoothing, s.slice_mm = 0.0, 1e5
     out = export_csv(win, tmp_path / "traj.csv")
     assert out is not None
     rows = list(csv.reader(open(out[0])))
-    assert rows[0] == ["frame", "t_s", "x_px", "y_px", "z_px", "x_mm", "y_mm", "z_mm"]
+    assert rows[0] == ["frame", "t_s", "x_px", "y_px", "z_px", "x_mm", "y_mm", "z_mm", "n_views"]
     assert len(rows) == L + 1
-    assert all(c != "" for c in rows[-1])            # 3 angles: x, y, z all determined
+    assert all(c != "" for c in rows[-1]) and rows[-1][-1] == "3"
     # ground truth of walkthrough.synthetic_click, written out independently of the fusion code:
     # displacement from k=0 of x = 28 sin(ph), y = 14 (1 - cos ph), z = 46 sin(ph / 2), ph = 2 pi k / (L - 1)
     def truth(k):
@@ -78,12 +80,12 @@ def test_full_walkthrough_exports_csv(win, tmp_path):
     req = s.required_indices()
     assert req[:3] == [0, 40, 80] and req[-1] == L - 1
     data = {int(r[0]): np.array([float(c) for c in r[2:]]) for r in rows[1:]}
-    for k in req:                                    # knots: exact up to the 0.01 px click rounding
-        np.testing.assert_allclose(data[k][:3], truth(k), atol=0.03)
-        np.testing.assert_allclose(data[k][3:], truth(k) * 100 / 560, atol=0.03 * 100 / 560)
+    for k in req:                                    # knots: up to click rounding and the mu-floor bias
+        np.testing.assert_allclose(data[k][:3], truth(k), atol=0.15)
+        np.testing.assert_allclose(data[k][3:6], truth(k) * 100 / 560, atol=0.15 * 100 / 560)
     # between knots the track is linear in k: k=20 is the mean of the k=0 and k=40 positions
-    np.testing.assert_allclose(data[20][:3], (truth(0) + truth(40)) / 2, atol=0.03)
-    np.testing.assert_allclose(data[60][:3], (truth(40) + truth(80)) / 2, atol=0.03)
+    np.testing.assert_allclose(data[20][:3], (data[0][:3] + data[40][:3]) / 2, atol=1e-4)
+    np.testing.assert_allclose(data[60][:3], (data[40][:3] + data[80][:3]) / 2, atol=1e-4)
     meta = json.loads(out[1].read_text())
     assert meta["common_length"] == L
     # autosave holds everything, including the stage
@@ -118,7 +120,7 @@ def test_reopen_restores_stage(win, tmp_path):
     assert cp.seq[cp.idx] == (0, 20)                 # first unclicked required pick
     assert "frame 25" in cp.canvas.caption           # start 5 + k 20
     assert cp.canvas.point is None and (cp.canvas.ghost.x(), cp.canvas.ghost.y()) == (603.0, 404.0)
-    assert cp.prog_lbl.text() == "pick 3/29 · 3/58 clicks"
+    assert cp.prog_lbl.text() == "pick 3/29 · 3/58 done"
 
 
 def test_missing_video_is_reported(win, tmp_path):

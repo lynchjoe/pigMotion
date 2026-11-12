@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from .fusion import FusionResult
+from .fusion import __doc__ as _FUSION_DOC
 from .session import Session, atomic_write_text
 
 __all__ = ["csv_columns", "write_csv", "write_metadata_json", "export"]
@@ -20,13 +21,17 @@ CONVENTIONS = {
     "u": "x_sign * (image-x - image-x at k=0); x_sign=+1 if image-right is +x on the reference video",
     "z": "+z is deeper (image down)",
     "frame": "synced slice index k; video frame = start + k",
-    "nan": "empty CSV cell = undetermined (see fusion.py docstring)",
+    "nan": "empty x/y/z cell = no fused video at all",
+    "n_views": "fused videos whose resolved state at k is a position (clicked or interpolated); "
+               "0 = bridged: the value comes from the smoothness term only",
+    "hidden": "per-video slice indices marked 'feature not visible'; frames between two hidden marks "
+              "count as hidden, frames past a video's file end have no data",
 }
 
 
 def csv_columns(result: FusionResult) -> list[str]:
     cols = ["frame", "t_s", "x_px", "y_px", "z_px"]
-    return cols + (["x_mm", "y_mm", "z_mm"] if result.xyz_mm is not None else [])
+    return cols + (["x_mm", "y_mm", "z_mm"] if result.xyz_mm is not None else []) + ["n_views"]
 
 
 def _fmt(v: float) -> str:
@@ -42,7 +47,7 @@ def write_csv(result: FusionResult, path: str | Path) -> Path:
         row = [str(int(result.frames[k])), f"{result.t_s[k]:.6f}", *map(_fmt, result.xyz_px[k])]
         if result.xyz_mm is not None:
             row += map(_fmt, result.xyz_mm[k])
-        w.writerow(row)
+        w.writerow(row + [str(int(result.n_views[k]))])
     atomic_write_text(path, buf.getvalue())
     return Path(path)
 
@@ -56,17 +61,29 @@ def write_metadata_json(session: Session, result: FusionResult, path: str | Path
     path = Path(path)
     sd = session.to_dict(base_dir=path.parent)
     d = {
-        "version": 1,
+        "version": 2,
         "created": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "common_length": session.common_length(),
         "stride": session.stride,
-        "required_indices": session.required_indices(),
+        "grid_indices": session.required_indices(),
         "fps": result.fps,
+        "fusion": {"method": result.method, "smoothing_s4": result.smoothing,
+                   "lambda_per_frame": result.smoothing * result.fps ** 4, "slice_mm": session.slice_mm,
+                   "sigma_px": result.sigma_px, "sigma_measured": result.sigma_measured,
+                   "half_extent_px": [float(h) for h in result.half_extent_px],
+                   "mu": [float(m) for m in result.mu],
+                   "feature_width_measured": bool(session.measured_widths()),
+                   "description": _FUSION_DOC.strip()},
         "videos": [
             {"name": v.name, "path": sd["videos"][i]["path"], "angle_deg": v.angle_deg,
              "start": v.start, "end": v.end if session.use_end_frames else None,
              "used_in_fusion": bool(result.used[i]),
-             "clicks": sd["videos"][i]["clicks"]}
+             "position_frames": int(np.isfinite(result.u_px[i]).sum()),
+             "feature_width_px": v.width_px,
+             "data_length": session.data_length(i),
+             "required_indices": session.required_indices(i),
+             "clicks": sd["videos"][i]["clicks"],
+             "hidden": sd["videos"][i]["hidden"]}
             for i, v in enumerate(session.videos)
         ],
         "conventions": {**CONVENTIONS, "x_positive": session.x_positive, "x_sign": session.x_sign,

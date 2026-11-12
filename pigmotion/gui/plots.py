@@ -54,6 +54,44 @@ def _polyline_with_gaps(xs: np.ndarray, ys: np.ndarray) -> list[QPolygonF]:
     return out
 
 
+def _segments(xs: np.ndarray, ys: np.ndarray, dashed: np.ndarray | None) -> list[tuple[QPolygonF, bool]]:
+    """Polylines split at NaN gaps and where the dashed mask (bridged frames) starts or stops; a step
+    touching a dashed frame is dashed."""
+    out, cur, cur_d = [], [], False
+    n = len(xs)
+    for j in range(n):
+        ok = np.isfinite(xs[j]) and np.isfinite(ys[j])
+        if not ok:
+            if cur:
+                out.append((QPolygonF(cur), cur_d))
+            cur = []
+            continue
+        pt = QPointF(float(xs[j]), float(ys[j]))
+        if cur:
+            d = dashed is not None and bool(dashed[j] or dashed[j - 1])
+            if len(cur) > 1 and d != cur_d:
+                out.append((QPolygonF(cur), cur_d))
+                cur = [cur[-1]]
+            cur_d = d
+        cur.append(pt)
+    if cur:
+        out.append((QPolygonF(cur), cur_d))
+    return out
+
+
+def _draw_segments(p: QPainter, segs, pen: QPen) -> None:
+    for poly, d in segs:
+        q = QPen(pen)
+        if d:
+            q.setStyle(Qt.DashLine)
+        p.setPen(q)
+        if poly.size() == 1:
+            p.setBrush(pen.color())
+            p.drawEllipse(poly[0], 2, 2)
+        else:
+            p.drawPolyline(poly)
+
+
 class _Plot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -99,14 +137,16 @@ class TracePlot(_Plot):
         self.series: list[tuple[str, np.ndarray, str]] = []
         self.unit = "px"
         self.cursor: int | None = None
+        self.dashed: np.ndarray | None = None   # (L,) bool: bridged frames drawn dashed
         self.xlabel = "synced frame"
 
     def sizeHint(self):
         return QSize(380, 200)
 
     def set_data(self, k: np.ndarray, series: list[tuple[str, np.ndarray, str]], unit: str = "px",
-                 cursor: int | None = None, message: str = "") -> None:
+                 cursor: int | None = None, message: str = "", dashed: np.ndarray | None = None) -> None:
         self.k, self.series, self.unit, self.cursor, self.message = k, series, unit, cursor, message
+        self.dashed = dashed
         self.update()
 
     def paintEvent(self, e) -> None:
@@ -151,15 +191,9 @@ class TracePlot(_Plot):
             pen = QPen(QColor(t[ck]), 2.0)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
-            p.setPen(pen)
             xs = np.array([X(v) for v in self.k]) if n else np.zeros(0)
             ys = np.array([Y(v) if np.isfinite(v) else np.nan for v in vals])
-            for poly in _polyline_with_gaps(xs, ys):
-                if poly.size() == 1:
-                    p.setBrush(QColor(t[ck]))
-                    p.drawEllipse(poly[0], 2, 2)
-                else:
-                    p.drawPolyline(poly)
+            _draw_segments(p, _segments(xs, ys, self.dashed), pen)
         p.restore()
         # legend: name + last finite value
         x = plot.left()
@@ -202,13 +236,15 @@ class PathPlot(_Plot):
         self.pb = np.zeros(0)
         self.unit = "px"
         self.current: int | None = None
+        self.dashed: np.ndarray | None = None
 
     def sizeHint(self):
         return QSize(190, 190)
 
     def set_data(self, pa: np.ndarray, pb: np.ndarray, unit: str = "px", current: int | None = None,
-                 message: str = "") -> None:
+                 message: str = "", dashed: np.ndarray | None = None) -> None:
         self.pa, self.pb, self.unit, self.current, self.message = pa, pb, unit, current, message
+        self.dashed = dashed
         self.update()
 
     def paintEvent(self, e) -> None:
@@ -245,9 +281,8 @@ class PathPlot(_Plot):
             ys = np.array([Y(v) if np.isfinite(v) else np.nan for v in self.pb])
             p.save()
             p.setClipRect(plot)
-            p.setPen(QPen(theme.color("accent"), 1.8))
-            for poly in _polyline_with_gaps(xs, ys):
-                p.drawPolyline(poly)
+            p.setBrush(Qt.NoBrush)
+            _draw_segments(p, _segments(xs, ys, self.dashed), QPen(theme.color("accent"), 1.8))
             first = int(np.flatnonzero(ok)[0])
             p.setPen(QPen(QColor(t["text"]), 1.5))
             p.setBrush(QColor(t["plot_bg"]))

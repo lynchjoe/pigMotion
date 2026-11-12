@@ -31,6 +31,8 @@ def _excepthook(etype, value, tb) -> None:
                       "details are in the terminal.", QMessageBox.Ok, app.activeWindow())
     box.setDetailedText(msg)
     box.setAttribute(Qt.WA_DeleteOnClose)
+    if box.parent() is None:
+        theme.manager().add_root(box)
     box.open()
 
 

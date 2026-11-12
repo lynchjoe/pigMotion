@@ -204,7 +204,7 @@ def test_C8_depth_rms_dash_for_one_view_number_for_two(win, tmp_path):
         s.set_click(0, k, 600.0, 400.0 + k / 126)
     win.ctrl.commit("clicks")
     wait_until(lambda: cp.result is not None and int(cp.result.used.sum()) == 1, 5, "live fusion")
-    assert cp.table_values()[0][2] == "—"            # one view: depth deviation is 0 by construction
+    assert cp.table_values()[0][2] == "0.00"         # one view, linear depth: the smooth fit matches it
     for k in req:                                    # video 1 complete, depth constant -> deviations ±w/2
         s.set_click(1, k, 610.0, 400.0)
     win.ctrl.commit("clicks")

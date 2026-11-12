@@ -1,17 +1,18 @@
 """Session state for the pigMotion workflow, with JSON persistence.
 
-Click invalidation rules (clicks are keyed by slice index k; video frame = start + k):
-- Changing a video's start frame clears that video's clicks (k -> frame mapping moved).
-- Changing an end frame, toggling use_end_frames, or a start change that
-  shortens the common length L drops clicks with k >= L in every video.
-  Clicks with k < L stay valid because their k -> frame mapping is unchanged.
-- Changing the stride clears nothing: off-stride clicks are real measurements
-  and are kept and used as interpolation knots.
-Mutators return the number of clicks they removed; the GUI can call
+A frame k of a video carries at most one label: a click (x, y) or a "hidden" mark (feature not
+visible). Labels are keyed by slice index k; video frame = start + k. Invalidation rules apply to
+both kinds alike:
+- Changing a video's start frame clears that video's labels (k -> frame mapping moved).
+- Anything that shortens the common length L, or the frames a video's file still has
+  (data_length), drops labels beyond it. Labels with smaller k stay valid (mapping unchanged).
+- Changing the stride clears nothing: off-stride labels are real measurements and are kept.
+Mutators return the number of labels they removed; the GUI can call
 clicks_cleared_by_start / clicks_cleared_by_length first to confirm with the user.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -24,10 +25,21 @@ from typing import Any
 
 __all__ = [
     "SCHEMA_VERSION", "Stage", "VideoEntry", "ScaleCalibration", "Session",
-    "parse_leading_number", "sort_video_paths", "atomic_write_text",
+    "parse_leading_number", "sort_video_paths", "atomic_write_text", "HIDDEN", "UNKNOWN", "NO_DATA",
+    "interp_periodic", "DEFAULT_SMOOTHING_S4", "DEFAULT_SLICE_MM", "DEFAULT_FEATURE_WIDTH_MM", "NOMINAL_MM_PER_PX",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2   # 2: per-video "hidden" marks (version 1 files load with none)
+# Resolved per-frame states besides a position (x, y); HIDDEN is also the mark value of a hidden label.
+HIDDEN = "hidden"
+UNKNOWN = "unknown"     # unlabelled and not fillable from its neighbours
+NO_DATA = "no_data"     # past the end of this video's file (longest-breath crop)
+
+# Fusion settings (fusion.py docstring). Smoothing lambda is per s^4 so it does not depend on the frame rate.
+DEFAULT_SMOOTHING_S4 = 1e-3
+DEFAULT_SLICE_MM = 3.0            # elevational slice thickness
+DEFAULT_FEATURE_WIDTH_MM = 5.0    # used while no feature width is measured
+NOMINAL_MM_PER_PX = 0.2           # converts the mm defaults above when no scale is set
 _LEADING_NUM = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
 
 
@@ -39,6 +51,7 @@ class Stage(str, Enum):
     CLICK = "click"     # click the feature on slice frames
     ORIENT = "orient"   # +x direction label on reference video, y flip
     SCALE = "scale"     # scale-bar calibration
+    WIDTH = "width"     # feature width on frame 0 of each video (optional)
     EXPORT = "export"
 
 
@@ -54,6 +67,36 @@ def sort_video_paths(paths: list[str | Path]) -> list[str]:
         n = parse_leading_number(p)
         return (n is None, n if n is not None else 0.0, Path(p).name.lower())
     return [str(p) for p in sorted(paths, key=key)]
+
+
+def interp_periodic(angles, values, at: float, period: float = 180.0) -> float:
+    """Linear interpolation of values(angle) with the given period between the nearest measured angles on
+    either side (wrapping); one angle -> constant. Repeated angles (mod period) are averaged."""
+    by: dict[float, list[float]] = {}
+    for a, v in zip(angles, values):
+        by.setdefault(round(a % period, 9), []).append(float(v))
+    xs = sorted(by)
+    if not xs:
+        raise ValueError("no values to interpolate")
+    ys = [sum(by[a]) / len(by[a]) for a in xs]
+    if len(xs) == 1:
+        return ys[0]
+    t = at % period
+    j = bisect.bisect_right(xs, t)
+    a0, y0 = (xs[j - 1], ys[j - 1]) if j > 0 else (xs[-1] - period, ys[-1])
+    a1, y1 = (xs[j], ys[j]) if j < len(xs) else (xs[0] + period, ys[0])
+    return y0 + (y1 - y0) * (t - a0) / (a1 - a0)
+
+
+def _runs(ks: list[int]) -> list[tuple[int, int]]:
+    """Sorted ints -> inclusive (first, last) runs of consecutive values."""
+    out: list[tuple[int, int]] = []
+    for k in ks:
+        if out and k == out[-1][1] + 1:
+            out[-1] = (out[-1][0], k)
+        else:
+            out.append((k, k))
+    return out
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
@@ -80,6 +123,13 @@ class VideoEntry:
     frame_count: int | None = None      # decodable frames (VideoSource.frame_count)
     fps: float | None = None
     clicks: dict[int, tuple[float, float]] = field(default_factory=dict)  # k -> (px, py) full-res pixels
+    hidden: set[int] = field(default_factory=set)   # k marked "feature not visible"; disjoint from clicks, never 0
+    width: tuple[tuple[float, float], tuple[float, float]] | None = None   # feature edges on slice 0 (px)
+
+    @property
+    def width_px(self) -> float | None:
+        """Lateral (image-x) separation of the two edge clicks."""
+        return None if self.width is None else abs(self.width[1][0] - self.width[0][0])
 
     @property
     def name(self) -> str:
@@ -120,6 +170,8 @@ class Session:
     flip_y: bool = False                # False: lateral axis (cos t, sin t); True: (cos t, -sin t)
     scale: ScaleCalibration = field(default_factory=ScaleCalibration)
     stage: Stage = Stage.IMPORT
+    smoothing: float = DEFAULT_SMOOTHING_S4   # lambda in s^4 (fusion.py)
+    slice_mm: float = DEFAULT_SLICE_MM
 
     # -- construction / angles -------------------------------------------
     @classmethod
@@ -191,7 +243,7 @@ class Session:
             elif self.scale.video_index > i:
                 self.scale.video_index -= 1
         self._recheck_angle_mode()
-        return len(v.clicks) + self._prune_beyond_length()
+        return len(v.clicks) + len(v.hidden) + self._prune_beyond_length()
 
     def _recheck_angle_mode(self) -> None:
         """angle_mode is informational: downgrade to "custom" when the angles no longer follow it."""
@@ -209,7 +261,7 @@ class Session:
         trial = Session.from_dict(self.to_dict())
         op(trial)
         return [i for i, (a, b) in enumerate(zip(self.videos, trial.videos))
-                if (a.start is not None or a.clicks) and a.angle_deg != b.angle_deg]
+                if (a.start is not None or a.clicks or a.hidden) and a.angle_deg != b.angle_deg]
 
     def set_fixed_spacing(self, spacing_deg: float) -> None:
         """angle_i = i * spacing in current (sorted) order."""
@@ -245,8 +297,10 @@ class Session:
         if v.end is not None and v.end >= v.frame_count:
             v.end = None
         if v.start is not None and v.start >= v.frame_count:
-            n += len(v.clicks)
+            n += len(v.clicks) + len(v.hidden)
             v.clicks.clear()
+            v.hidden.clear()
+            v.width = None
             v.start = None
         return n + self._prune_beyond_length()
 
@@ -300,8 +354,10 @@ class Session:
                 v.end = None     # stale end (ends are off): drop it rather than block the start
         if frame == v.start:
             return 0
-        removed = len(v.clicks)
+        removed = len(v.clicks) + len(v.hidden)
         v.clicks.clear()
+        v.hidden.clear()
+        v.width = None                  # measured on slice 0, which just moved
         v.start = frame
         return removed + self._prune_beyond_length()
 
@@ -338,16 +394,26 @@ class Session:
         return n if n is not None and n > 0 else None
 
     def common_length(self) -> int | None:
-        """L = min over videos of available_length; None until every video determines it."""
+        """L over available_length: max with end frames (longest marked breath), else min (shortest run).
+        None until every video determines it."""
         lens = [self.available_length(i) for i in range(len(self.videos))]
         if not lens or any(n is None for n in lens):
             return None
-        return min(lens)
+        return max(lens) if self.use_end_frames else min(lens)
 
     def limiting_videos(self) -> list[int]:
-        """Videos whose available length equals L (the ones cropping everyone else)."""
+        """Videos whose available length equals L: the shortest run, or with end frames the longest breath."""
         L = self.common_length()
         return [] if L is None else [i for i in range(len(self.videos)) if self.available_length(i) == L]
+
+    def data_length(self, i: int) -> int | None:
+        """Slice indices [0, n) that exist in video i's file; n < L only when the longest-breath crop runs
+        past the end of this file (those k are NO_DATA)."""
+        L = self.common_length()
+        v = self.videos[i]
+        if L is None or v.start is None:
+            return None
+        return L if v.frame_count is None else max(0, min(L, v.frame_count - v.start))
 
     def video_frame(self, i: int, k: int) -> int:
         """Video frame index shown at slice index k."""
@@ -356,43 +422,163 @@ class Session:
             raise ValueError(f"no start frame for video {i}")
         return start + int(k)
 
-    def required_indices(self) -> list[int]:
-        """Slice indices needing a click: 0, stride, 2*stride, ... plus L-1."""
-        L = self.common_length()
-        if not L or L <= 0:
+    def grid_indices(self, i: int | None = None) -> list[int]:
+        """First-pass grid 0, stride, 2*stride, ... plus the last frame: of [0, L), or of video i's data."""
+        n = self.common_length() if i is None else self.data_length(i)
+        if not n or n <= 0:
             return []
-        ks = list(range(0, L, self.stride))
-        if ks[-1] != L - 1:
-            ks.append(L - 1)
+        ks = list(range(0, n, self.stride))
+        if ks[-1] != n - 1:
+            ks.append(n - 1)
         return ks
 
-    # -- clicks ----------------------------------------------------------
-    def set_click(self, i: int, k: int, px: float, py: float) -> None:
+    def required_indices(self, i: int | None = None) -> list[int]:
+        """Frames of video i that must be labelled (click or hidden). Without i: grid_indices() over [0, L).
+
+        required(i) = G | T1 | T2, G = grid_indices(i):
+        T1: for consecutive grid frames a < b both labelled with different kinds (click vs hidden),
+            every frame strictly between (the visibility changes somewhere in there; second pass).
+            Labelling inside never shrinks T1, so every such frame gets its own label.
+        T2: for consecutive labelled frames a < b (off-grid labels included) of different kinds with
+            b - a > 1 and no grid frame between them, the frames strictly between.
+        Everything else is filled from its labelled neighbours (resolved_states).
+        """
+        if i is None:
+            return self.grid_indices()
+        grid = self.grid_indices(i)
+        if not grid:
+            return []
+        lab = self.marks(i)
+        req = set(grid)
+        for a, b in zip(grid, grid[1:]):
+            if a in lab and b in lab and (lab[a] == HIDDEN) != (lab[b] == HIDDEN):
+                req.update(range(a + 1, b))
+        ks = sorted(k for k in lab if k < grid[-1] + 1)
+        for a, b in zip(ks, ks[1:]):
+            if b - a > 1 and (lab[a] == HIDDEN) != (lab[b] == HIDDEN):
+                j = bisect.bisect_right(grid, a)
+                if j >= len(grid) or grid[j] >= b:          # no grid frame strictly between
+                    req.update(range(a + 1, b))
+        return sorted(req)
+
+    def resolved_states(self, i: int) -> list:
+        """Per k in [0, L): (x, y) position, HIDDEN, UNKNOWN or NO_DATA.
+
+        Labels are themselves; between consecutive labels of the same kind, clicks interpolate linearly
+        and hidden marks fill hidden; anything else unlabelled is UNKNOWN; k >= data_length(i) is NO_DATA.
+        """
         L = self.common_length()
-        if L is None:
+        n = self.data_length(i)
+        if not L or n is None:
+            return []
+        lab = {k: m for k, m in self.marks(i).items() if k < n}
+        out: list = [UNKNOWN] * n + [NO_DATA] * (L - n)
+        ks = sorted(lab)
+        for k in ks:
+            out[k] = lab[k]
+        for a, b in zip(ks, ks[1:]):
+            ma, mb = lab[a], lab[b]
+            if ma == HIDDEN and mb == HIDDEN:
+                out[a + 1:b] = [HIDDEN] * (b - a - 1)
+            elif ma != HIDDEN and mb != HIDDEN:
+                for k in range(a + 1, b):
+                    t = (k - a) / (b - a)
+                    out[k] = (ma[0] + t * (mb[0] - ma[0]), ma[1] + t * (mb[1] - ma[1]))
+        return out
+
+    def frames_without_position(self, videos: list[int] | None = None) -> list[int]:
+        """k in [0, L) where none of `videos` (default all) resolves to a position."""
+        L = self.common_length()
+        if not L:
+            return []
+        vids = range(len(self.videos)) if videos is None else videos
+        has = [False] * L
+        for i in vids:
+            for k, st in enumerate(self.resolved_states(i)):
+                if isinstance(st, tuple):
+                    has[k] = True
+        return [k for k in range(L) if not has[k]]
+
+    # -- clicks ----------------------------------------------------------
+    def _check_k(self, i: int, k: int) -> int:
+        n = self.data_length(i)
+        if n is None:
             raise ValueError("common length undetermined; set start (and end) frames first")
-        if not 0 <= int(k) < L:
-            raise IndexError(f"slice index {k} out of range [0, {L})")
+        if not 0 <= int(k) < n:
+            raise IndexError(f"slice index {k} out of range [0, {n}) for {self.videos[i].name}")
+        return int(k)
+
+    def set_click(self, i: int, k: int, px: float, py: float) -> None:
+        """Click at k (replaces a hidden mark). IndexError past the video's data (data_length)."""
+        k = self._check_k(i, k)
         if not (math.isfinite(px) and math.isfinite(py)):
             raise ValueError(f"click ({px}, {py}) is not finite")
-        self.videos[i].clicks[int(k)] = (float(px), float(py))
+        self.videos[i].hidden.discard(k)
+        self.videos[i].clicks[k] = (float(px), float(py))
+
+    def set_hidden(self, i: int, k: int) -> None:
+        """Mark k "not visible" (replaces a click). Frame 0 never: the feature is on the probe axis there."""
+        k = self._check_k(i, k)
+        if k == 0:
+            raise ValueError("frame 0 cannot be marked not visible (the feature is on the probe axis)")
+        self.videos[i].clicks.pop(k, None)
+        self.videos[i].hidden.add(k)
 
     def remove_click(self, i: int, k: int) -> bool:
         return self.videos[i].clicks.pop(int(k), None) is not None
 
+    def remove_hidden(self, i: int, k: int) -> bool:
+        v = self.videos[i]
+        had = int(k) in v.hidden
+        v.hidden.discard(int(k))
+        return had
+
+    def get_mark(self, i: int, k: int):
+        """(x, y), HIDDEN or None."""
+        v = self.videos[i]
+        return HIDDEN if k in v.hidden else v.clicks.get(k)
+
+    def set_mark(self, i: int, k: int, m) -> None:
+        """Inverse of get_mark (None removes either label)."""
+        if m is None:
+            self.remove_click(i, k)
+            self.remove_hidden(i, k)
+        elif m == HIDDEN:
+            self.set_hidden(i, k)
+        else:
+            self.set_click(i, k, *m)
+
+    def marks(self, i: int) -> dict:
+        """{k: (x, y) | HIDDEN} for video i."""
+        v = self.videos[i]
+        return {**v.clicks, **{k: HIDDEN for k in v.hidden}}
+
     def clear_clicks(self, i: int | None = None) -> int:
+        """Remove clicks and hidden marks; returns how many."""
         vids = self.videos if i is None else [self.videos[i]]
-        n = sum(len(v.clicks) for v in vids)
+        n = sum(len(v.clicks) + len(v.hidden) for v in vids)
         for v in vids:
             v.clicks.clear()
+            v.hidden.clear()
         return n
 
+    def is_frame_done(self, i: int, k: int) -> bool:
+        """The one definition of "frame k of video i needs no more work" (progress, advance, completeness)."""
+        v = self.videos[i]
+        return k in v.clicks or k in v.hidden
+
     def missing_clicks(self, i: int) -> list[int]:
-        clicks = self.videos[i].clicks
-        return [k for k in self.required_indices() if k not in clicks]
+        """Required frames of video i without a label (click or hidden)."""
+        return [k for k in self.required_indices(i) if not self.is_frame_done(i, k)]
 
     def is_video_complete(self, i: int) -> bool:
-        return bool(self.required_indices()) and not self.missing_clicks(i)
+        return bool(self.required_indices(i)) and not self.missing_clicks(i)
+
+    def second_pass(self, i: int) -> list[int]:
+        """Missing frames of video i once its whole grid is labelled (the transition frames); else []."""
+        if any(not self.is_frame_done(i, k) for k in self.grid_indices(i)):
+            return []
+        return self.missing_clicks(i)
 
     def complete_videos(self) -> list[int]:
         return [i for i in range(len(self.videos)) if self.is_video_complete(i)]
@@ -403,14 +589,28 @@ class Session:
         later = [k for k in miss if k > after]
         return (later or miss or [None])[0]
 
+    def next_missing_pick(self, i: int, after: int = -1) -> tuple[int, int] | None:
+        """(video, k) to do next: video i first (next_missing(i, after)), then the following videos
+        in order (wrapping), each at its first missing index. None when nothing is missing."""
+        n = len(self.videos)
+        for d in range(n):
+            vi = (i + d) % n
+            k = self.next_missing(vi, after if d == 0 else -1)
+            if k is not None:
+                return vi, k
+        return None
+
     def click_progress(self) -> tuple[int, int]:
-        """(required clicks done, required clicks total) across all videos."""
-        req = self.required_indices()
-        done = sum(k in v.clicks for v in self.videos for k in req)
-        return done, len(req) * len(self.videos)
+        """(required frames labelled, required frames) summed over videos' own required sets."""
+        done = total = 0
+        for i in range(len(self.videos)):
+            req = self.required_indices(i)
+            total += len(req)
+            done += sum(self.is_frame_done(i, k) for k in req)
+        return done, total
 
     def clicks_cleared_by_start(self, i: int, frame: int | None) -> int:
-        """How many clicks set_start(i, frame) would remove (dry run)."""
+        """How many labels (clicks + hidden marks) set_start(i, frame) would remove (dry run)."""
         return self._dry_run(lambda s: s.set_start(i, frame))
 
     def clicks_cleared_by_length(self, i: int | None = None, end: int | None = None,
@@ -429,15 +629,51 @@ class Session:
         return fn(Session.from_dict(self.to_dict()))
 
     def _prune_beyond_length(self) -> int:
-        L = self.common_length()
-        if L is None:
+        if self.common_length() is None:
             return 0
         n = 0
-        for v in self.videos:
-            for k in [k for k in v.clicks if k >= L]:
+        for i, v in enumerate(self.videos):
+            end = self.data_length(i)
+            for k in [k for k in v.clicks if k >= end]:
                 del v.clicks[k]
                 n += 1
+            gone = {k for k in v.hidden if k >= end}
+            v.hidden -= gone
+            n += len(gone)
         return n
+
+    # -- feature width / out-of-plane extent --------------------------------
+    def set_width(self, i: int, p1: tuple[float, float] | None, p2: tuple[float, float] | None) -> None:
+        """Feature edges on video i's slice 0; None clears."""
+        if p1 is None or p2 is None:
+            self.videos[i].width = None
+            return
+        pts = tuple((float(a), float(b)) for a, b in (p1, p2))
+        if not all(math.isfinite(c) for q in pts for c in q):
+            raise ValueError("width points must be finite")
+        self.videos[i].width = pts
+
+    def mm_per_px_or_nominal(self) -> float:
+        return self.scale.mm_per_px or NOMINAL_MM_PER_PX
+
+    def measured_widths(self) -> list[int]:
+        return [i for i, v in enumerate(self.videos) if v.width_px is not None]
+
+    def feature_width_px_at(self, angle_deg: float) -> float:
+        """Feature width seen by a probe at angle_deg: measured widths interpolated over angle (period 180),
+        or DEFAULT_FEATURE_WIDTH_MM when none is measured."""
+        m = self.measured_widths()
+        if not m:
+            return DEFAULT_FEATURE_WIDTH_MM / self.mm_per_px_or_nominal()
+        return interp_periodic([self.videos[i].angle_deg for i in m], [self.videos[i].width_px for i in m],
+                               angle_deg, 180.0)
+
+    def half_extent_px(self, i: int) -> float:
+        """h_i: out-of-plane half-extent of the feature for video i = half the width seen at theta_i + 90,
+        in quadrature with half the slice thickness."""
+        f = self.feature_width_px_at(self.videos[i].angle_deg + 90.0) / 2
+        sl = self.slice_mm / self.mm_per_px_or_nominal() / 2
+        return math.hypot(f, sl)
 
     # -- status ----------------------------------------------------------
     def problems(self) -> list[str]:
@@ -454,7 +690,13 @@ class Session:
             for i, v in enumerate(self.videos):
                 m = len(self.missing_clicks(i))
                 if m:
-                    out.append(f"{v.name}: {m} frames unclicked")
+                    out.append(f"{v.name}: {m} frames unlabelled")
+            comp = self.complete_videos()
+            if comp:
+                where = "any video" if len(comp) == len(self.videos) else "any fully labelled video"
+                for a, b in _runs(self.frames_without_position(comp)):
+                    out.append((f"frame {a}" if a == b else f"frames {a}–{b}") + f": not seen in {where} "
+                               "(values are bridged)")
         if self.x_positive is None:
             out.append("+x direction not labelled")
         if self.scale.mm_per_px is None:
@@ -471,6 +713,8 @@ class Session:
                 "angle_deg": v.angle_deg, "start": v.start, "end": v.end,
                 "frame_count": v.frame_count, "fps": v.fps,
                 "clicks": {str(k): list(xy) for k, xy in sorted(v.clicks.items())},
+                "hidden": sorted(v.hidden),
+                "width": None if v.width is None else [list(q) for q in v.width],
             }
             if base_dir is not None:
                 try:
@@ -491,6 +735,8 @@ class Session:
             "scale": {"p1": list(sc.p1) if sc.p1 else None, "p2": list(sc.p2) if sc.p2 else None,
                       "mm": sc.mm, "video_index": sc.video_index, "frame": sc.frame},
             "stage": self.stage.value,
+            "smoothing": self.smoothing,
+            "slice_mm": self.slice_mm,
         }
 
     @classmethod
@@ -554,6 +800,19 @@ class Session:
             )
             if any(k < 0 for k in v.clicks):
                 raise ValueError(f"video {j}: negative click index")
+            hidden = vd.get("hidden") or []        # absent in version-1 files
+            if not isinstance(hidden, list):
+                raise ValueError(f"video {j}: 'hidden' must be a list")
+            v.hidden = {opt_int(k, f"video {j} hidden index") for k in hidden}
+            if None in v.hidden or 0 in v.hidden:
+                raise ValueError(f"video {j}: frame 0 (or null) cannot be hidden")
+            if v.hidden & set(v.clicks):
+                raise ValueError(f"video {j}: frames {sorted(v.hidden & set(v.clicks))} are both clicked and hidden")
+            wd = vd.get("width")
+            if wd is not None:
+                if not isinstance(wd, list) or len(wd) != 2:
+                    raise ValueError(f"video {j}: 'width' must be [[x, y], [x, y]] or null")
+                v.width = (point(wd[0], f"video {j} width"), point(wd[1], f"video {j} width"))
             vids.append(v)
         sd = d.get("scale") or {}
         if not isinstance(sd, dict):
@@ -575,7 +834,11 @@ class Session:
                 frame=opt_int(sd.get("frame"), "scale frame"),
             ),
             stage=Stage(d.get("stage", Stage.IMPORT.value)),
+            smoothing=num(d.get("smoothing", DEFAULT_SMOOTHING_S4), "smoothing"),
+            slice_mm=num(d.get("slice_mm", DEFAULT_SLICE_MM), "slice_mm"),
         )
+        if s.smoothing < 0 or s.slice_mm < 0:
+            raise ValueError("smoothing and slice_mm must be >= 0")
         for i, v in enumerate(s.videos):   # re-validate frames against known counts (drops what can't be valid)
             if v.frame_count is not None:
                 fps = v.fps

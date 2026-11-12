@@ -157,7 +157,7 @@ def test_hold_stops_at_last_frame_of_video(win, tmp_path):
     assert s.videos[1].clicks == {} and cp.seq[cp.idx] == (0, 252)  # never rolled into video 1
     assert msgs[-1] == "Hold reached the last frame of this video; release the mouse"
     QTest.mouseRelease(cp.canvas, Qt.LeftButton, Qt.NoModifier, q1)
-    assert cp.seq[cp.idx] == (1, 0) and s.videos[1].clicks == {}     # release moves on like a click
+    assert cp.seq[cp.idx] == (0, 0) and s.videos[1].clicks == {}     # release moves on like a click: k=0, 100 still missing
 
 
 def test_press_on_existing_point_drags_not_tracks(win, tmp_path):

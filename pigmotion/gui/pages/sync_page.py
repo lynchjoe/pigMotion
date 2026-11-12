@@ -10,7 +10,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QHBoxLayout, QSplitter, QToolButton, QVBoxLayout, QWidget
 
-from ...session import Session, Stage
+from ...session import HIDDEN, Session, Stage
 from .. import theme, widgets
 from ..icons import ThemedIcons
 from ..imageview import ImageView
@@ -31,8 +31,15 @@ def _apply_undo(s: Session, e: dict) -> int:
         setattr(v, e["field"], e["before"])
         if e["field"] == "start" and e.get("end_before") is not None:
             v.end = e["end_before"]                      # a start mark may have cleared the end
-    for j, removed in e["removed"].items():
-        s.videos[j].clicks.update(removed)              # only what the mark discarded
+    for j, removed in e["removed"].items():             # only what the mark discarded
+        v = s.videos[j]
+        for k, m in removed.items():
+            if m == HIDDEN:
+                v.clicks.pop(k, None)
+                v.hidden.add(k)
+            else:
+                v.hidden.discard(k)
+                v.clicks[k] = m
     return s._prune_beyond_length()
 
 
@@ -180,7 +187,8 @@ class SyncPage(Page):
         if not self.s.use_end_frames:
             return ("Every slice is cropped to the shortest remaining run (shaded below), "
                     "or pick each video's last exhalation frame instead.")
-        return "Scrub to the last frame of exhalation and press Mark. The kept region is outlined below."
+        return ("Scrub to the last frame of exhalation and press Mark. Every slice is cropped to the longest "
+                "marked breath (outlined below); shorter ones keep playing past their end.")
 
     def picking(self) -> bool:
         return self.mode == "start" or self.s.use_end_frames
@@ -340,24 +348,24 @@ class SyncPage(Page):
 
     # -- undo (D13): each entry is the delta of one mark, never a whole-session snapshot -----------
     def _begin_entry(self, i: int | None, field: str) -> dict:
-        """Record what the next mutation may change: field of video i, and every video's clicks."""
+        """Record what the next mutation may change: field of video i, and every video's labels."""
         s = self.s
         before = s.use_end_frames if field == "use_end" else getattr(s.videos[i], field)
         return {"i": i, "field": field, "before": before,
-                "clicks_before": [dict(v.clicks) for v in s.videos], "paths": [v.path for v in s.videos]}
+                "clicks_before": [s.marks(j) for j in range(len(s.videos))], "paths": [v.path for v in s.videos]}
 
     def _finish_entry(self, e: dict) -> None:
         s = self.s
         i, field = e["i"], e["field"]
         e["after"] = s.use_end_frames if field == "use_end" else getattr(s.videos[i], field)
         e["end_before"] = e.pop("end_before", None)
-        # exactly the clicks this mark discarded, per video
-        e["removed"] = {j: {k: xy for k, xy in cb.items() if k not in s.videos[j].clicks}
+        # exactly the labels (clicks and hidden marks) this mark discarded, per video
+        e["removed"] = {j: {k: m for k, m in cb.items() if not s.is_frame_done(j, k)}
                         for j, cb in enumerate(e.pop("clicks_before"))}
         e["removed"] = {j: r for j, r in e["removed"].items() if r}
         touched = set(e["removed"]) | ({i} if i is not None else set())
         # state of the touched videos right after the mark; undo requires it unchanged
-        e["after_state"] = {j: (s.videos[j].start, s.videos[j].end, dict(s.videos[j].clicks) if j == i else None)
+        e["after_state"] = {j: (s.videos[j].start, s.videos[j].end, s.marks(j) if j == i else None)
                             for j in touched}
         e["use_end_after"] = s.use_end_frames
         self.undo_stack.append(e)
@@ -368,9 +376,9 @@ class SyncPage(Page):
             return False
         for j, (st, en, cl) in e["after_state"].items():
             v = s.videos[j]
-            if (v.start, v.end) != (st, en) or (cl is not None and v.clicks != cl):
-                return False   # changed since the mark (incl. clicks picked against the new frame)
-            if any(k in v.clicks for k in e["removed"].get(j, {})):
+            if (v.start, v.end) != (st, en) or (cl is not None and s.marks(j) != cl):
+                return False   # changed since the mark (incl. labels picked against the new frame)
+            if any(s.is_frame_done(j, k) for k in e["removed"].get(j, {})):
                 return False
         return True
 
@@ -398,11 +406,12 @@ class SyncPage(Page):
             if clear_end:
                 parts.append(f"Frame {f} is after this video's end frame ({v.end}); the end frame will be cleared.")
             if lost:
-                parts.append(f"{lost} click{'s' if lost != 1 else ''} will be discarded"
-                             + (" (this video's own clicks were picked against the old start)." if v.clicks else "."))
+                parts.append(f"{lost} frame label{'s' if lost != 1 else ''} (clicks or not-visible marks) will be "
+                             "discarded" + (" (this video's own labels were picked against the old start)."
+                                            if v.clicks or v.hidden else "."))
             if parts and not widgets.confirm(
                     self, "Move start frame?", f"{v.name}: start {old} → frame {f}.\n\n" + "\n".join(parts),
-                    f"Move start{' and discard ' + str(lost) + ' clicks' if lost else ''}", "Keep current start"):
+                    f"Move start{' and discard ' + str(lost) + ' labels' if lost else ''}", "Keep current start"):
                 return
         else:
             if f == v.end:
@@ -411,9 +420,9 @@ class SyncPage(Page):
             old = "unset" if v.end is None else f"frame {v.end}"
             if lost and not widgets.confirm(
                     self, "Move end frame?",
-                    f"{v.name}: end {old} → frame {f}.\n\nThe common length shrinks, so {lost} click"
-                    f"{'s' if lost != 1 else ''} beyond it will be discarded.",
-                    f"Move end and discard {lost} clicks", "Keep current end"):
+                    f"{v.name}: end {old} → frame {f}.\n\nThe common length shrinks, so {lost} frame label"
+                    f"{'s' if lost != 1 else ''} (clicks or not-visible marks) beyond it will be discarded.",
+                    f"Move end and discard {lost} labels", "Keep current end"):
                 return
         e = self._begin_entry(i, "start" if self.mode == "start" else "end")
         if self.mode == "start":
@@ -475,8 +484,8 @@ class SyncPage(Page):
         if lost and not widgets.confirm(
                 self, "Change how slices end?",
                 f"Switching to '{'pick end frames' if use else 'crop to shortest'}' shortens the common length, "
-                f"so {lost} click{'s' if lost != 1 else ''} beyond it will be discarded.",
-                f"Switch and discard {lost} clicks", "Keep current choice"):
+                f"so {lost} frame label{'s' if lost != 1 else ''} beyond it will be discarded.",
+                f"Switch and discard {lost} labels", "Keep current choice"):
             self.choice.set_value("pick" if self.s.use_end_frames else "crop")
             return
         e = self._begin_entry(None, "use_end")
@@ -500,9 +509,9 @@ class SyncPage(Page):
     # -- views ------------------------------------------------------------
     def _markers(self, i: int):
         v = self.s.videos[i]
-        L = self.s.common_length()
+        n = self.s.data_length(i)
         end = v.end if self.s.use_end_frames else None
-        used = (v.start, v.start + L - 1) if (L and v.start is not None) else None
+        used = (v.start, v.start + n - 1) if n else None      # clipped where the file ends inside the crop
         return v.start, end, used
 
     def _update_readout(self) -> None:
@@ -533,8 +542,11 @@ class SyncPage(Page):
             return ""
         med = statistics.median(others)
         if cand < SHORT_FRACTION * med:
-            return (f"Ending here keeps {cand} frames (others ~{med:g}); every slice would be cut to "
-                    f"{cand}.")
+            return (f"Ending here gives {cand} frames (others ~{med:g}). Is this the last exhalation? "
+                    "(This video would then play past its end to the longest breath.)")
+        if cand * SHORT_FRACTION > med:
+            return (f"Ending here gives {cand} frames (others ~{med:g}); every slice would be extended to "
+                    f"{cand} (the longest marked breath).")
         return ""
 
     def _update_side(self) -> None:
@@ -560,7 +572,8 @@ class SyncPage(Page):
                                     (f"marked end: frame {v.end}" if v.end is not None else "end not marked yet"))
             left = sum(x.end is None for x in s.videos)
             L = s.common_length()
-            self.done_lbl.setText("" if left else f"All end frames marked (L = {L} frames). Continue to Click →")
+            self.done_lbl.setText("" if left else f"All end frames marked (L = {L} frames, the longest breath). "
+                                                  "Continue to Click →")
         else:
             L = s.common_length()
             self.marked_lbl.setText(f"Start frame {v.start} · kept frames {v.start}–{v.start + L - 1}" if L else "")
@@ -585,7 +598,8 @@ class SyncPage(Page):
             pend = (f"{len(left)} more to mark · now showing {self.ctrl.angle_label(self.cur)}" if self.cur in left
                     else f"{len(left)} more to mark")
         fps = next((self.ctrl.source(r.index).fps for r in rows), 30.0)
-        self.stack.set_rows(rows, n, s.common_length(), fps, pend, show_ends=s.use_end_frames)
+        self.stack.set_rows(rows, n, s.common_length(), fps, pend, show_ends=s.use_end_frames,
+                            limit_word="longest" if s.use_end_frames else "limiting")
         self.stack_count.setText(f"{len(rows)} of {n} marked" if self.mode == "start"
                                  else (f"{sum(v.end is not None for v in s.videos)} of {n} ends marked"
                                        if s.use_end_frames else f"{n} videos"))
@@ -597,12 +611,16 @@ class SyncPage(Page):
         L = s.common_length()
         if L:
             names = ", ".join(self.ctrl.angle_label(j) for j in s.limiting_videos())
-            return f"Common length L = {L} frames ({L / fpsm:.2f} s) · limited by {names}"
+            if not s.use_end_frames:
+                return f"Common length L = {L} frames ({L / fpsm:.2f} s) · limited by {names}"
+            short = [self.ctrl.angle_label(i) for i in range(len(s.videos)) if (s.data_length(i) or 0) < L]
+            return (f"Common length L = {L} frames ({L / fpsm:.2f} s) · longest breath: {names}"
+                    + (f" · file ends early (no data after): {', '.join(short)}" if short else ""))
         known = [(s.available_length(i), i) for i in range(len(s.videos))]
         known = [(n, i) for n, i in known if n]
         if known and self.mode == "end" and s.use_end_frames:
-            m = min(n for n, _ in known)
+            m = max(n for n, _ in known)
             names = ", ".join(self.ctrl.angle_label(i) for n, i in known if n == m)
             return (f"Provisional L = {m} frames ({m / fpsm:.2f} s) from {len(known)} of {len(s.videos)} ends "
-                    f"· limited by {names}")
+                    f"· longest breath: {names}")
         return ""

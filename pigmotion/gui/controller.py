@@ -14,7 +14,8 @@ __all__ = ["SessionController", "STAGES", "STAGE_TITLES"]
 STAGES = list(Stage)
 STAGE_TITLES = {
     Stage.IMPORT: "Import", Stage.START: "Sync start", Stage.END: "End of slice", Stage.CLICK: "Click",
-    Stage.ORIENT: "Orientation", Stage.SCALE: "Scale", Stage.EXPORT: "Results",
+    Stage.ORIENT: "Orientation", Stage.SCALE: "Scale", Stage.WIDTH: "Width",
+    Stage.EXPORT: "Results",
 }
 
 
@@ -25,7 +26,8 @@ def autosave_dir() -> Path:
 
 
 class SessionController(QObject):
-    """changed(tag): tag in {videos, angles, info, start, end, length, clicks, stride, orient, scale, stage}."""
+    """changed(tag): tag in {videos, angles, info, start, end, length, clicks, stride, orient, scale, width,
+    fusion, stage}."""
     changed = Signal(str)
     reset = Signal()             # a different Session object was loaded
     videoState = Signal(int)     # a video finished opening (or failed)
@@ -160,5 +162,6 @@ class SessionController(QObject):
                            "finish the start/end frames first")
         st[Stage.ORIENT] = (ready, s.x_positive is not None, "add videos first")
         st[Stage.SCALE] = (ready, s.scale.mm_per_px is not None, "add videos first")
+        st[Stage.WIDTH] = (ready and starts, n > 0 and len(s.measured_widths()) == n, "mark every start frame first")
         st[Stage.EXPORT] = (ready and L is not None, False, "finish the start/end frames first")
         return st

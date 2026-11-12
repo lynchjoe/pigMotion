@@ -69,7 +69,9 @@ def test_common_length_with_ends():
     assert s.common_length() == 80  # ends ignored until enabled
     s.set_use_end_frames(True)
     assert [s.available_length(i) for i in range(3)] == [51, 66, 80]
-    assert s.common_length() == 51
+    assert s.common_length() == 80 and s.limiting_videos() == [2]   # ends: the longest marked breath
+    s.set_end(2, 100)
+    assert s.common_length() == 66 and s.limiting_videos() == [1]
     s.set_end(1, None)
     assert s.common_length() is None
 
@@ -142,7 +144,8 @@ def test_progress_and_invalidation():
     assert s.set_use_end_frames(True) == 2      # k=70, 79 dropped from video 0
     assert s.common_length() == 61 and max(s.videos[0].clicks) == 60
     assert s.missing_clicks(0) == []             # 60 is now the last index and was clicked
-    assert s.clicks_cleared_by_length(0, 40) == 3  # k=40,50,60
+    assert s.clicks_cleared_by_length(0, 40) == 0  # longest crop: others keep L = 61, video 0's file goes on
+    assert s.clicks_cleared_by_length(None, None, use_end_frames=False) == 0
     # start change that shrinks L also prunes other videos
     s.set_use_end_frames(False)
     assert s.set_start(2, 70) == 2 and s.common_length() == 50  # video 0 loses k=50, 60
@@ -156,7 +159,7 @@ def test_problems():
     s.x_positive = "right"
     s.scale.p1, s.scale.p2, s.scale.mm = (0, 0), (3, 4), 10
     assert s.scale.mm_per_px == 2.0
-    assert s.problems() == ["v0.mp4: 10 frames unclicked"]
+    assert s.problems() == ["v0.mp4: 10 frames unlabelled"]
 
 
 def test_json_roundtrip(tmp_path):
@@ -180,7 +183,7 @@ def test_json_roundtrip(tmp_path):
     p = tmp_path / "sess" / "a.session.json"
     p.parent.mkdir()
     s.save(p)
-    assert json.loads(p.read_text())["version"] == 1
+    assert json.loads(p.read_text())["version"] == 2   # 2 added "hidden"
     assert [f.name for f in p.parent.iterdir()] == ["a.session.json"]  # no temp left behind
     assert Session.load(p) == s
 

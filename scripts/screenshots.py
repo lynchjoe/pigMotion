@@ -22,7 +22,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from pigmotion.gui import theme  # noqa: E402
 from pigmotion.gui.app import create_app  # noqa: E402
 from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, export_csv, mark_ends, mark_starts,  # noqa: E402
-                                       pump, settle, wait_until)
+                                       measure_widths, pump, settle, wait_until)
 from pigmotion.session import Stage  # noqa: E402
 
 
@@ -86,6 +86,9 @@ def main() -> None:
     shot("03b_end_pick_5of9", ep.view)
     mark_ends(win, list(range(5, 9)))
     shot("03c_end_pick_all", ep.view)
+    ep.load(2)                                   # shortest breath: plays on to the longest (outlined)
+    ep.seek(DEMO_STARTS[2] + win.ctrl.session.common_length() - 4)
+    shot("03d_end_longest_crop", ep.view)
 
     # -- click ----------------------------------------------------------------
     s = win.ctrl.session
@@ -93,11 +96,11 @@ def main() -> None:
     win.ctrl.commit("stride")
     win.goto(Stage.CLICK)
     cp = win.pages[Stage.CLICK]
-    click_videos(win, [0], partial=12)
+    click_videos(win, [0], partial=12, hide=True)
     cp.canvas.mouse_img = QPointF(760, 520)
     shot("04a_click_first_video", cp.canvas)
-    click_videos(win, [0, 1, 2], seed=1)
-    click_videos(win, [3], seed=2, partial=7)
+    click_videos(win, [0, 1, 2], seed=1, hide=True)
+    click_videos(win, [3], seed=2, partial=7, hide=True)
     cp.canvas.mouse_img = QPointF(720, 600)
 
     def zoom():
@@ -106,6 +109,16 @@ def main() -> None:
     shot("04b_click_3_done", cp.canvas, prep=lambda: cp.canvas.fit_view())
     shot("04c_click_zoomed", cp.canvas, prep=zoom)
     cp.canvas.fit_view()
+    # a frame marked "not visible" in a finished video
+    hi, hk = next((i, min(s.videos[i].hidden)) for i in (2, 1, 0) if s.videos[i].hidden)
+    cp.go(cp.seq.index((hi, hk)))
+    cp.canvas.mouse_img = QPointF(720, 600)
+    shot("04e_click_hidden", cp.canvas)
+    # second pass: video 6's grid labelled, the frames around its visibility changes still to do
+    click_videos(win, [6], seed=4, partial=len(s.grid_indices(6)), hide=True)
+    cp.jump_video(6)
+    assert cp.pass_text(6).startswith("Second pass"), cp.pass_text(6)
+    shot("04f_click_second_pass", cp.canvas)
     # hold-to-track mid-run on video 4 (rate 2 fps so the run is still going while both themes are shot)
     cp.jump_video(4)
     settle(win, cp.canvas)
@@ -141,11 +154,30 @@ def main() -> None:
     shot("06_scale", sc.canvas)
     sc.canvas.mouse_img = None
 
+    # -- feature width (optional) -----------------------------------------------------------
+    win.goto(Stage.WIDTH)
+    wp = win.pages[Stage.WIDTH]
+    measure_widths(win, list(range(7)))
+    wp.load(3)
+    wp.canvas.fit_view()
+    wp.canvas.set_view(wp.canvas.fit_scale() * 2.0, QPointF(720, 560))
+    wp.canvas.mouse_img = QPointF(735, 640)                 # loupe sits left of the cursor, below the bracket
+    shot("06b_width", wp.canvas)
+    wp.canvas.mouse_img = None
+    wp.canvas.fit_view()
+
     # -- finish clicks and results ---------------------------------------------
     win.goto(Stage.CLICK)
-    click_videos(win, list(range(3, 9)), seed=3)
+    click_videos(win, list(range(3, 9)), seed=3, hide=True)
     win.goto(Stage.EXPORT)
     shot("07_results")
+    rp = win.pages[Stage.EXPORT]
+    rp.tabs.setCurrentIndex(1)
+    rp.view3d.planes.setChecked(True)
+    rp.table.selectRow(min(48, rp.result.length - 1))
+    shot("07b_results_3d")
+    rp.tabs.setCurrentIndex(0)
+    rp.view3d.planes.setChecked(False)
     csv, js = export_csv(win, tmp / "trajectory.csv")
     rows = csv.read_text().strip().splitlines()
     print(f"exported {csv} ({len(rows) - 1} rows x {len(rows[0].split(','))} cols)")
@@ -201,7 +233,7 @@ def main() -> None:
     for st, name, view in ((Stage.IMPORT, "10a_small_import", None), (Stage.START, "10b_small_sync", "view"),
                            (Stage.END, "10c_small_end", "view"), (Stage.CLICK, "10d_small_click", "canvas"),
                            (Stage.ORIENT, "10e_small_orient", "canvas"), (Stage.SCALE, "10f_small_scale", "canvas"),
-                           (Stage.EXPORT, "10g_small_results", None)):
+                           (Stage.WIDTH, "10f2_small_width", "canvas"), (Stage.EXPORT, "10g_small_results", None)):
         win.goto(st)
         pg = win.pages[st]
         shot(name, getattr(pg, view) if view else None)

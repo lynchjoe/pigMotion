@@ -11,15 +11,19 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QPro
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ...fusion import fuse_session
-from ...session import Stage
+from ...session import HIDDEN, Stage
 from .. import theme, widgets
 from ..icons import ThemedIcons
-from ..imageview import ImageView, marker, outlined_text
+from ..imageview import ImageView, marker, outlined_text, pill, pill_rect
 from ..plots import PathPlot, TracePlot
+from ..timeline import FrameTrack
 from ..widgets import ElidedLabel, NoWheelSpinBox, button, card, label, scroll_column
 from .base import Page
 
 HIT_PX = 14
+HIDE_TIP = "The feature is not visible on this frame (X); the next frame follows like after a click"
+HIDE_TIP_K0 = "Frame 0 is always visible: the feature lies on the probe axis at the first inhalation frame"
+HIDDEN_BADGE = "⊘ Not visible in this frame"
 UNDO_INVALIDATING = ("start", "end", "length", "videos", "info")   # change which frame a (video, k) means
 
 
@@ -37,6 +41,7 @@ class ClickCanvas(ImageView):
         super().__init__(parent)
         self.point: QPointF | None = None
         self.ghost: QPointF | None = None
+        self.hidden = False                 # frame marked "not visible": badge instead of a point
         self.tracking = ""                  # caption-strip badge text while a hold-run is active
         self._drag = False
         self._press: QPointF | None = None  # pending quick click (until release or hold timeout)
@@ -134,6 +139,11 @@ class ClickCanvas(ImageView):
             p.end()
 
     def paint_overlay(self, p: QPainter) -> None:
+        if self.hidden:                     # top-left of the image area; ultrasound is dark in both themes
+            f = theme.ui_font(12, bold=True)
+            v = self.view_rect()
+            pill(p, pill_rect(f, HIDDEN_BADGE, v.left() + 12, v.top() + 10, h=24), HIDDEN_BADGE, f,
+                 fg=QColor(theme.OVERLAY["hidden"]), bg=QColor(20, 18, 34, 200))
         if self.ghost is not None:
             marker(p, self.to_widget(self.ghost), 6, QColor(theme.OVERLAY["mark_alt"]), alpha=150, dashed=True)
         if self.point is not None:
@@ -155,14 +165,14 @@ class ClickCanvas(ImageView):
 
 class ClickPage(Page):
     stage = Stage.CLICK
-    instruction_text = ("Click the feature's centre of mass (the next frame follows), or press and hold to track it "
-                        "while frames advance. Drag a point to adjust; ⌘/Ctrl+Z undoes.")
+    instruction_text = ("Click the feature's centre of mass (the next frame follows), press X if it is not visible, "
+                        "or press and hold to track it. Drag a point to adjust; ⌘/Ctrl+Z undoes.")
 
     def __init__(self, ctrl, parent=None):
         super().__init__(ctrl, parent)
         self.seq: list[tuple[int, int]] = []
         self.idx = 0
-        self.undo_stack: list[tuple[int, int, tuple | None, tuple | None]] = []
+        self.undo_stack: list[tuple] = []   # (video, k, mark before, mark after) or ("hold", video, {k: mark}, k0)
         self.result = None
         self._icons = ThemedIcons()
         self._fuse_timer = QTimer(self)
@@ -211,11 +221,17 @@ class ClickPage(Page):
         self.prog_lbl = label("", "small")
         pr.addWidget(self.prog_lbl)
         lay.addLayout(pr)
+        self.track = FrameTrack()
+        self.track.setToolTip("")
+        self.track.frameClicked.connect(self.go_frame)
+        lay.addWidget(self.track)
+        self.pass_lbl = label("", "small", wrap=True)
+        lay.addWidget(self.pass_lbl)
         og = QHBoxLayout()
         self.offgrid_lbl = label("", "small", wrap=True)
         og.addWidget(self.offgrid_lbl, 1)
         self.offgrid_btn = button("Delete off-grid…", flat=True,
-                                  tip="Remove clicks that are not on the current stride grid")
+                                  tip="Remove labels on frames the current stride and visibility changes don't require")
         self.offgrid_btn.clicked.connect(self.delete_offgrid)
         og.addWidget(self.offgrid_btn)
         lay.addLayout(og)
@@ -223,14 +239,17 @@ class ClickPage(Page):
         nav.setSpacing(6)
         self.prev_btn = button("Prev", tip="Previous required frame (←)")
         self.next_btn = button("Next", tip="Next required frame (→)")
-        self.skip_btn = button("Next unclicked", tip="Jump to the next frame without a click (N)")
-        self.undo_btn = button("Undo", tip="Undo last click or drag (⌘/Ctrl+Z)")
-        self.del_btn = button("Delete", tip="Remove the point on this frame (Delete)")
+        self.skip_btn = button("Next unlabelled", tip="Jump to the next required frame without a label (N)")
+        self.undo_btn = button("Undo", tip="Undo last click, not-visible mark or drag (⌘/Ctrl+Z)")
+        self.del_btn = button("Delete", tip="Remove the point or not-visible mark on this frame (Delete)")
+        self.hide_btn = button("Not visible", tip=HIDE_TIP)
         for b, ic in ((self.prev_btn, "prev"), (self.next_btn, "next"), (self.skip_btn, "skip"),
                       (self.undo_btn, "undo"), (self.del_btn, "remove")):
             b.setFocusPolicy(Qt.NoFocus)
             b.setIconSize(QSize(14, 14))
             self._icons.bind(b, ic)
+        self.hide_btn.setFocusPolicy(Qt.NoFocus)
+        self.hide_btn.clicked.connect(self.hide_current)
         self.prev_btn.clicked.connect(lambda: self.go(self.idx - 1))
         self.next_btn.clicked.connect(lambda: self.go(self.idx + 1))
         self.skip_btn.clicked.connect(self.next_unclicked)
@@ -241,6 +260,7 @@ class ClickPage(Page):
         lay.addLayout(nav)
         nav2 = QHBoxLayout()
         nav2.setSpacing(6)
+        nav2.addWidget(self.hide_btn)
         nav2.addWidget(self.undo_btn)
         nav2.addWidget(self.del_btn)
         nav2.addStretch(1)
@@ -295,11 +315,12 @@ class ClickPage(Page):
 
         vc, vl = card(None, margins=10, spacing=4)
         vt = label("Videos · pick-noise RMS (px)", "h2")
-        vt.setToolTip("Lateral needs ≥3 fused videos (0 by construction with 2); depth needs ≥2.")
+        vt.setToolTip("RMS of the live fit's data-term residuals over the frames this video sees the feature: "
+                      "lateral a·p − u, depth z − w.")
         vl.addWidget(vt)
         # one column per video; scrolls horizontally when many (C2)
         self.table = QTableWidget(3, 0)
-        self.table.setVerticalHeaderLabels(["Clicks", "Lateral", "Depth"])
+        self.table.setVerticalHeaderLabels(["Done", "Lateral", "Depth"])
         self.table.verticalHeader().setDefaultSectionSize(20)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -313,6 +334,7 @@ class ClickPage(Page):
         self.table.horizontalHeader().setMinimumSectionSize(40)
         self.table.setFont(theme.ui_font(12))
         self.table.cellClicked.connect(lambda r, c: self.jump_video(c))
+        self.table.horizontalHeader().sectionClicked.connect(self.jump_video)
         vl.addWidget(self.table)
         side.addWidget(vc)
         sw = QWidget()
@@ -332,9 +354,27 @@ class ClickPage(Page):
             self._update_table()
 
     # -- sequence ---------------------------------------------------------
+    # seq = every (video, k) in each video's required set (Session.required_indices(i)). That set grows
+    # and shrinks as labels change (visibility transitions), so it is rebuilt after every edit (_reseq).
     def _build_seq(self) -> None:
-        req = self.s.required_indices()
-        self.seq = [(i, k) for i in range(len(self.s.videos)) for k in req]
+        self.seq = [(i, k) for i in range(len(self.s.videos)) for k in self.s.required_indices(i)]
+
+    def _reseq(self, key: tuple[int, int] | None = None) -> None:
+        """Rebuild seq keeping idx on key (default: the current item); if key left the required set,
+        on the next required frame of that video after it (else its last)."""
+        if key is None and 0 <= self.idx < len(self.seq):
+            key = self.seq[self.idx]
+        self._build_seq()
+        if key is None or not self.seq:
+            self.idx = min(self.idx, max(len(self.seq) - 1, 0))
+            return
+        if key in self.seq:
+            self.idx = self.seq.index(key)
+            return
+        i, k = key
+        js = [j for j, (vi, kk) in enumerate(self.seq) if vi == i]
+        later = [j for j in js if self.seq[j][1] > k]
+        self.idx = (later or js[-1:] or [min(self.idx, len(self.seq) - 1)])[0]
 
     def on_reset(self) -> None:
         if self.run is not None:
@@ -352,8 +392,10 @@ class ClickPage(Page):
         cur = None
         if self.seq and 0 <= self.idx < len(self.seq):
             cur = self.seq[self.idx]
-        if cur is None or (cur[1] in self.s.videos[cur[0]].clicks):
-            self.idx = self._first_missing(0)
+        if cur is None:
+            self.idx = 0
+        if self.seq and self.s.is_frame_done(*self.seq[self.idx]):
+            self.idx = self._next_missing_idx(self.idx)
         self.stride.blockSignals(True)
         self.stride.setValue(self.s.stride)
         self.stride.blockSignals(False)
@@ -364,25 +406,32 @@ class ClickPage(Page):
     def refresh(self, tag: str) -> None:
         if tag in ("start", "end", "length", "videos", "info", "angles", "stride", "theme"):
             cur = self.seq[self.idx] if 0 <= self.idx < len(self.seq) else None
-            self._build_seq()
-            self.idx = self.seq.index(cur) if cur in self.seq else min(self.idx, max(len(self.seq) - 1, 0))
+            if self.run is None:
+                self._reseq(cur)
             self.show_current()
         self._fuse_timer.start()
 
-    def _first_missing(self, start: int) -> int:
-        n = len(self.seq)
-        for d in range(n):
-            j = (start + d) % n
-            i, k = self.seq[j]
-            if k not in self.s.videos[i].clicks:
-                return j
-        return min(start, max(n - 1, 0))
+    def _next_missing_idx(self, j: int) -> int:
+        """Seq index of the next unfinished frame after seq[j]: its own video first (wrapping), then the
+        other videos (Session.next_missing_pick). j itself when nothing is missing."""
+        if not self.seq:
+            return 0
+        nxt = self.s.next_missing_pick(*self.seq[j])
+        return self.seq.index(nxt) if nxt in self.seq else j
 
     def go(self, j: int) -> None:
         if not self.seq:
             return
         self.idx = min(max(j, 0), len(self.seq) - 1)
         self.show_current()
+
+    def go_frame(self, k: int) -> None:
+        """Track click: frame k of the current video if it is required, else the nearest required one."""
+        if not self.seq or self.run is not None:
+            return
+        i = self.seq[self.idx][0]
+        js = [j for j, (vi, _) in enumerate(self.seq) if vi == i]
+        self.go(min(js, key=lambda j: (abs(self.seq[j][1] - k), self.seq[j][1])))
 
     def _video_bounds(self) -> tuple[int, int]:
         """First and last sequence index of the current video."""
@@ -391,53 +440,81 @@ class ClickPage(Page):
         return js[0], js[-1]
 
     def next_unclicked(self) -> None:
-        self.go(self._first_missing(self.idx + 1))
+        self.go(self._next_missing_idx(self.idx))
+
+    def _advance_after_pick(self, was_complete: bool, key: tuple[int, int]) -> None:
+        """After a label on key = (i, k): next unfinished frame of video i after k (wrapping, so the frames
+        around visibility changes come after the grid); once it is finished, the next video with missing
+        frames. A re-pick in an already finished video steps on within that video."""
+        i, k = key
+        if was_complete:
+            nxt = [kk for kk in self.s.required_indices(i) if kk > k]
+            if nxt:
+                self.idx = self.seq.index((i, nxt[0]))
+        else:
+            nxt = self.s.next_missing_pick(i, k)
+            if nxt in self.seq:
+                self.idx = self.seq.index(nxt)
 
     def jump_video(self, i: int) -> None:
         js = [j for j, (vi, k) in enumerate(self.seq) if vi == i]
         if not js:
             return
-        miss = [j for j in js if self.seq[j][1] not in self.s.videos[i].clicks]
+        miss = [j for j in js if not self.s.is_frame_done(i, self.seq[j][1])]
         self.go((miss or js)[0])
 
-    # -- clicks -----------------------------------------------------------
-    def _set(self, i: int, k: int, xy: tuple | None) -> None:
-        if xy is None:
-            self.s.remove_click(i, k)
-        else:
-            self.s.set_click(i, k, *xy)
+    # -- labels -----------------------------------------------------------
+    def _set(self, i: int, k: int, m) -> None:
+        """m: (x, y), HIDDEN or None (Session.set_mark)."""
+        self.s.set_mark(i, k, m)
 
     def _can_click(self) -> bool:
         return bool(self.seq) and self.ctrl.source(self.seq[self.idx][0]) is not None and self.canvas._pix is not None
 
+    def _label(self, m) -> None:
+        """Put label m on the current frame, record undo, then advance like a click."""
+        i, k = self.seq[self.idx]
+        before = self.s.get_mark(i, k)
+        was_complete = self.s.is_video_complete(i)
+        self._set(i, k, m)
+        self.undo_stack.append((i, k, before, m))
+        self._reseq((i, k))
+        self.ctrl.commit("clicks")
+        done, total = self.s.click_progress()
+        if done == total and not was_complete:
+            self.ctrl.message.emit("All required frames labelled. Continue to Orientation →")
+        else:
+            self._advance_after_pick(was_complete, (i, k))
+        self.show_current()
+
     def place(self, p: QPointF) -> None:
         if not self._can_click():
             return
+        self._label((round(p.x(), 2), round(p.y(), 2)))
+
+    def hide_current(self) -> None:
+        """Mark the current frame "not visible" (X) and advance like a click."""
+        if not self.seq or self.run is not None:
+            return
         i, k = self.seq[self.idx]
-        before = self.s.videos[i].clicks.get(k)
-        after = (round(p.x(), 2), round(p.y(), 2))
-        self._set(i, k, after)
-        self.undo_stack.append((i, k, before, after))
-        self.ctrl.commit("clicks")
-        done, total = self.s.click_progress()
-        if done == total:
-            self.ctrl.message.emit("All required frames clicked. Continue to Orientation →")
-        elif self.idx < len(self.seq) - 1:
-            self.idx += 1
-        else:
-            self.idx = self._first_missing(0)
-        self.show_current()
+        if k == 0:
+            self.ctrl.message.emit("Frame 0 is always visible: the feature lies on the probe axis there")
+            return
+        if self.s.get_mark(i, k) == HIDDEN:
+            return
+        self._label(HIDDEN)
 
     def drag_to(self, p: QPointF) -> None:
         if not self._can_click():
             return
         i, k = self.seq[self.idx]
-        before = self.s.videos[i].clicks.get(k)
+        before = self.s.get_mark(i, k)
         after = (round(p.x(), 2), round(p.y(), 2))
         if before == after:
             return
         self._set(i, k, after)
         self.undo_stack.append((i, k, before, after))
+        self._reseq((i, k))
         self.ctrl.commit("clicks")
         self.show_current()
 
@@ -445,11 +522,12 @@ class ClickPage(Page):
         if not self.seq:
             return
         i, k = self.seq[self.idx]
-        before = self.s.videos[i].clicks.get(k)
+        before = self.s.get_mark(i, k)
         if before is None:
             return
         self._set(i, k, None)
         self.undo_stack.append((i, k, before, None))
+        self._reseq((i, k))
         self.ctrl.commit("clicks")
         self.show_current()
 
@@ -459,38 +537,47 @@ class ClickPage(Page):
         while self.undo_stack:
             e = self.undo_stack.pop()
             if e[0] == "hold":                      # one step for a whole hold-run
-                _, i, before, start = e
-                for k, xy in before.items():
-                    self._set(i, k, xy)
+                _, i, before, k0 = e
+                for k, m in before.items():
+                    self._set(i, k, m)
+                self._reseq((i, k0))
                 self.ctrl.commit("clicks")
-                self.go(start)
+                self.show_current()
                 return
             i, k, before, after = e
-            if i >= len(self.s.videos) or (i, k) not in self.seq:
+            if i >= len(self.s.videos) or not k < (self.s.data_length(i) or 0):
                 continue
             self._set(i, k, before)
+            self._reseq((i, k))
             self.ctrl.commit("clicks")
-            self.go(self.seq.index((i, k)))
+            self.show_current()
             return
         self.ctrl.message.emit("Nothing to undo")
 
     def offgrid(self) -> dict[int, list[int]]:
-        req = set(self.s.required_indices())
-        return {i: sorted(k for k in v.clicks if k not in req) for i, v in enumerate(self.s.videos)
-                if any(k not in req for k in v.clicks)}
+        """Labels on frames the video's required set does not include (still used as knots)."""
+        out = {}
+        for i in range(len(self.s.videos)):
+            req = set(self.s.required_indices(i))
+            ks = sorted(k for k in self.s.marks(i) if k not in req)
+            if ks:
+                out[i] = ks
+        return out
 
     def delete_offgrid(self) -> None:
         og = self.offgrid()
         n = sum(len(ks) for ks in og.values())
         if not n or not widgets.confirm(
-                self, "Delete off-grid clicks?",
-                f"{n} click{'s' if n != 1 else ''} are not on the every-{self.s.stride}-frames grid but still shape "
-                "the interpolated trajectory. Delete them?", f"Delete {n} clicks", "Keep them"):
+                self, "Delete off-grid labels?",
+                f"{n} label{'s' if n != 1 else ''} (clicks or not-visible marks) are on frames the every-"
+                f"{self.s.stride}-frames grid doesn't require, but still shape the trajectory. Delete them?",
+                f"Delete {n} labels", "Keep them"):
             return
         for i, ks in og.items():
             for k in ks:
-                self.s.remove_click(i, k)
+                self._set(i, k, None)
         self.undo_stack.clear()
+        self._reseq()
         self.ctrl.commit("clicks")
         self.show_current()
 
@@ -501,13 +588,15 @@ class ClickPage(Page):
     # -- hold-to-track ----------------------------------------------------------------------------
     # Sampling rule: frame k is displayed for 1/rate s; the cursor position is sampled at the END of that
     # dwell (just before advancing), so the user has the whole dwell to settle on the feature. The press
-    # position itself is the pick for the frame on screen when the hold began.
+    # position itself is the pick for the frame on screen when the hold began. A run records clicks only
+    # (overwriting clicks and hidden marks alike) and walks the video's required frames, which it
+    # re-reads after every record because clicks can open or close visibility transitions.
     def hold_start(self, p: QPointF) -> None:
         if not self._can_click() or self.run is not None:
             return
         i, k = self.seq[self.idx]
         rate = self.rate.value()
-        self.run = {"video": i, "start": self.idx, "before": {}, "rate": rate, "done": False,
+        self.run = {"video": i, "start": k, "before": {}, "rate": rate, "done": False,
                     "last_save": time.monotonic()}
         self.canvas.tracking = f"● tracking {rate} fps"
         self._hold_record(p)
@@ -517,18 +606,23 @@ class ClickPage(Page):
         i, k = self.seq[self.idx]
         r = self.run
         if k not in r["before"]:
-            r["before"][k] = self.s.videos[i].clicks.get(k)
-        self.s.set_click(i, k, round(p.x(), 2), round(p.y(), 2))   # overwrites an existing click
+            r["before"][k] = self.s.get_mark(i, k)
+        self.s.set_click(i, k, round(p.x(), 2), round(p.y(), 2))   # overwrites a click or hidden mark
         self._fuse_timer.start()                                    # debounced live fusion
 
     def _hold_advance(self) -> None:
         r = self.run
-        if self.idx + 1 < len(self.seq) and self.seq[self.idx + 1][0] == r["video"]:
-            self.idx += 1
+        i, k = self.seq[self.idx]
+        self._reseq((i, k))
+        nxt = [kk for kk in self.s.required_indices(i) if kk > k]
+        if nxt:
+            self.idx = self.seq.index((i, nxt[0]))
             self.show_current()
             self._dwell.start(int(1000 / r["rate"]))
         else:                                       # never roll into the next video
             r["done"] = True
+            if (i, k) in self.seq:
+                self.idx = self.seq.index((i, k))
             self.show_current()
             self.ctrl.message.emit("Hold reached the last frame of this video; release the mouse")
         self._maybe_save()
@@ -560,13 +654,12 @@ class ClickPage(Page):
         r = self._hold_finish()
         if r is None:
             return
-        changed = {k: b for k, b in r["before"].items()}
+        changed = dict(r["before"])
         if changed:
             self.undo_stack.append(("hold", r["video"], changed, r["start"]))
-        if r["done"]:                               # like a click on the last frame: move on
-            done, total = self.s.click_progress()
-            if done < total:
-                self.idx = self.idx + 1 if self.idx < len(self.seq) - 1 else self._first_missing(0)
+        self._reseq()
+        if r["done"]:       # reached the video's last frame: on release (not mid-gesture) move on like a click
+            self.idx = self._next_missing_idx(self.idx)
         self.ctrl.commit("clicks")                  # always saved at release
         self.ctrl.message.emit(f"Tracked {len(changed)} frame{'s' if len(changed) != 1 else ''}")
         self.show_current()
@@ -577,9 +670,9 @@ class ClickPage(Page):
             return
         for k, b in r["before"].items():
             self._set(r["video"], k, b)
-        self.idx = r["start"]
+        self._reseq((r["video"], r["start"]))
         self.ctrl.commit("clicks")
-        self.ctrl.message.emit("Hold cancelled; clicks restored")
+        self.ctrl.message.emit("Hold cancelled; labels restored")
         self.show_current()
 
     def shortcut(self, name: str) -> bool:
@@ -594,7 +687,7 @@ class ClickPage(Page):
         acts = {"left": lambda: self.go(self.idx - 1), "right": lambda: self.go(self.idx + 1),
                 "shift_left": lambda: self.go(self.idx - 10), "shift_right": lambda: self.go(self.idx + 10),
                 "undo": self.undo, "next_unclicked": self.next_unclicked, "delete": self.delete_point,
-                "home": home, "end": end,
+                "hide": self.hide_current, "home": home, "end": end,
                 "shift_home": lambda: self.go(0), "shift_end": lambda: self.go(len(self.seq) - 1)}
         if name in acts:
             acts[name]()
@@ -602,20 +695,37 @@ class ClickPage(Page):
         return False
 
     # -- display ----------------------------------------------------------
+    def pass_text(self, i: int) -> str:
+        """Status line for video i's labelling pass (also used by tests)."""
+        s = self.s
+        second = s.second_pass(i)
+        if second:
+            return (f"Second pass: {len(second)} frame{'s' if len(second) != 1 else ''} around visibility changes "
+                    "— label each as clicked or not visible.")
+        miss = s.missing_clicks(i)
+        if miss and len(miss) < len(s.required_indices(i)):
+            return f"First pass: every {s.stride} frame{'s' if s.stride != 1 else ''} (X = not visible)."
+        return ""
+
     def show_current(self) -> None:
         s = self.s
         L = s.common_length()
         if not self.seq or not L:
             self.canvas.placeholder = "Set start frames first"
+            self.canvas.hidden = False
             self.canvas.set_image(None)
+            self.track.set_data([], (), (), (), None)
             return
         i, k = self.seq[self.idx]
         v = s.videos[i]
         f = s.video_frame(i, k)
         src = self.ctrl.source(i)
-        self.canvas.caption = f"{self.ctrl.angle_label(i)}  ·  slice {k + 1}/{L}  ·  frame {f}  ·  {v.name}"
+        n = s.data_length(i)
+        self.canvas.caption = (f"{self.ctrl.angle_label(i)}  ·  slice {k + 1}/{L}"
+                               + (f" (file ends at {n})" if n < L else "") + f"  ·  frame {f}  ·  {v.name}")
         clicks = v.clicks
         self.canvas.point = QPointF(*clicks[k]) if k in clicks else None
+        self.canvas.hidden = k in v.hidden
         prev = [kk for kk in clicks if kk < k]
         self.canvas.ghost = QPointF(*clicks[max(prev)]) if prev else None
         self._shown_key = None
@@ -635,25 +745,37 @@ class ClickPage(Page):
         else:   # B11: never keep the previous video's picture under a new (video, k)
             self.canvas.placeholder = f"{v.name} is not loaded (missing or unreadable). Fix it on the Import page."
             self.canvas.point = self.canvas.ghost = None
+            self.canvas.hidden = False
             self.canvas.set_image(None)
         self.canvas.update()
-        req = s.required_indices()
+        req = s.required_indices(i)
         self.angle_lbl.setText(self.ctrl.angle_label(i))
         self.vid_lbl.setText(f"Video {i + 1} of {len(s.videos)}")
         self.name_lbl.set_text(v.name, v.path)
         done, total = s.click_progress()
         self.progress.setMaximum(max(total, 1))
         self.progress.setValue(done)
-        self.prog_lbl.setText(f"pick {req.index(k) + 1}/{len(req)} · {done}/{total} clicks")
-        self.prog_lbl.setToolTip(f"Slice frame {k + 1} of {L}; {len(req)} required frames per video")
+        vdone = sum(s.is_frame_done(i, kk) for kk in req)
+        self.prog_lbl.setText(f"pick {req.index(k) + 1}/{len(req)} · {done}/{total} done")
+        self.prog_lbl.setToolTip(f"Slice frame {k + 1} of {L}. This video: {vdone}/{len(req)} required frames "
+                                 f"labelled ({len(v.hidden)} not visible). All videos: {done}/{total}.")
+        self.track.set_data(s.resolved_states(i), clicks.keys(), v.hidden, s.missing_clicks(i), k)
+        pt = self.pass_text(i)
+        self.pass_lbl.setText(pt)
+        self.pass_lbl.setProperty("role", "warn" if pt.startswith("Second") else "small")
+        self.pass_lbl.style().unpolish(self.pass_lbl)
+        self.pass_lbl.style().polish(self.pass_lbl)
+        self.pass_lbl.setVisible(bool(pt))
         og = sum(len(ks) for ks in self.offgrid().values())
-        self.offgrid_lbl.setText(f"{og} extra off-grid click{'s' if og != 1 else ''} (still used for interpolation)"
+        self.offgrid_lbl.setText(f"{og} extra off-grid label{'s' if og != 1 else ''} (still used for the trajectory)"
                                  if og else "")
         self.offgrid_lbl.setVisible(bool(og))
         self.offgrid_btn.setVisible(bool(og))
         self.prev_btn.setEnabled(self.idx > 0)
         self.next_btn.setEnabled(self.idx < len(self.seq) - 1)
-        self.del_btn.setEnabled(k in clicks)
+        self.del_btn.setEnabled(k in clicks or k in v.hidden)
+        self.hide_btn.setEnabled(k != 0 and k not in v.hidden)
+        self.hide_btn.setToolTip(HIDE_TIP_K0 if k == 0 else HIDE_TIP)
         self.undo_btn.setEnabled(bool(self.undo_stack))
         self.trace.cursor = k
         self.trace.update()
@@ -668,27 +790,26 @@ class ClickPage(Page):
             self._shown_key = (i, k)
 
     def table_values(self) -> list[tuple[str, str, str]]:
-        """(clicks, lateral, depth) display strings per video (also used by tests)."""
+        """(done, lateral, depth) display strings per video (also used by tests)."""
         s = self.s
-        req = s.required_indices()
         r = self.result
         n = len(s.videos)
-        nviews = int(r.used.sum()) if r is not None and len(r.used) == n else 0
+        ok = r is not None and len(r.used) == n
         out = []
-        for i, v in enumerate(s.videos):
-            done = sum(k in v.clicks for k in req)
-            lat = dep = "—"
-            if nviews and r.used[i]:
-                if nviews >= 3 and np.isfinite(r.lateral_rms_px[i]):
-                    lat = f"{r.lateral_rms_px[i]:.2f}"
-                if nviews >= 2 and np.isfinite(r.depth_rms_px[i]):   # C8: 1 view -> 0 by construction
+        for i in range(n):
+            req = s.required_indices(i)
+            done = sum(s.is_frame_done(i, k) for k in req)
+            rad = dep = "—"
+            if ok and r.used[i]:
+                if np.isfinite(r.lateral_rms_px[i]):
+                    rad = f"{r.lateral_rms_px[i]:.2f}"
+                if np.isfinite(r.depth_rms_px[i]):
                     dep = f"{r.depth_rms_px[i]:.2f}"
-            out.append(("✓" if req and done == len(req) else f"{done}", lat, dep))
+            out.append(("✓" if s.is_video_complete(i) else f"{done}", rad, dep))
         return out
 
     def _update_table(self) -> None:
         s = self.s
-        req = s.required_indices()
         n = len(s.videos)
         self.table.setColumnCount(n)
         self.table.setHorizontalHeaderLabels([self.ctrl.angle_label(i) for i in range(n)])
@@ -698,13 +819,16 @@ class ClickPage(Page):
         if not fits:
             hh.setDefaultSectionSize(46)
         cur = self.seq[self.idx][0] if self.seq else -1
-        for i, (c, lat, dep) in enumerate(self.table_values()):
+        for i, (c, rad, dep) in enumerate(self.table_values()):
             v = s.videos[i]
-            done = sum(k in v.clicks for k in req)
-            for row, t in enumerate((c, lat, dep)):
+            req = s.required_indices(i)
+            done = sum(s.is_frame_done(i, k) for k in req)
+            tip = (f"{v.name}: {done}/{len(req)} required frames labelled ({len(v.clicks)} clicks, "
+                   f"{len(v.hidden)} not visible)\nClick to jump to this video")
+            for row, t in enumerate((c, rad, dep)):
                 it = QTableWidgetItem(t)
                 it.setTextAlignment(Qt.AlignCenter)
-                it.setToolTip(f"{v.name}: {done}/{len(req)} required frames clicked\nClick to jump to this video")
+                it.setToolTip(tip)
                 if row == 0 and t == "✓":
                     it.setForeground(theme.color("success"))   # rebuilt on theme change (C4)
                 self.table.setItem(row, i, it)
@@ -725,19 +849,18 @@ class ClickPage(Page):
         k = np.arange(L)
         x, y, z = r.xyz_px.T
         used = [i for i in range(len(s.videos)) if r.used[i]]
-        angs = {round(s.videos[i].angle_deg % 180, 6) for i in used}
+        gaps = int(r.bridged.sum())
         msg = ""
         if not used:
             msg = "No data yet — click the first frames of a video."
-        elif not np.isfinite(x).any() and not np.isfinite(y).any():
-            msg = f"x, y undetermined: need ≥2 videos at different angles (have {len(angs)})."
-        elif not np.isfinite(y).any():
-            msg = "y undetermined: need a second, non-parallel angle."
+        elif gaps:
+            msg = f"{gaps} unseen frame{'s' if gaps != 1 else ''} so far: bridged (dashed)"
         cur = self.seq[self.idx][1] if self.seq else None
-        self.trace.set_data(k, [("x", x, "x"), ("y", y, "y"), ("z (+deeper)", z, "z")], "px", cursor=cur, message=msg)
-        xy_msg = "" if np.isfinite(x).any() and np.isfinite(y).any() else "x/y not yet determined"
-        self.xy.set_data(x, y, "px", cur, xy_msg)
-        self.xz.set_data(x, z, "px", cur, "" if np.isfinite(x).any() else "x not yet determined")
-        self.views_lbl.setText(f"{len(used)} video{'s' if len(used) != 1 else ''} · "
-                               f"{len(angs)} angle{'s' if len(angs) != 1 else ''}")
+        self.trace.set_data(k, [("x", x, "x"), ("y", y, "y"), ("z (+deeper)", z, "z")], "px", cursor=cur, message=msg,
+                            dashed=r.bridged)
+        has = np.isfinite(x).any()
+        self.xy.set_data(x, y, "px", cur, "" if has else "no data yet", dashed=r.bridged)
+        self.xz.set_data(x, z, "px", cur, "" if has else "no data yet", dashed=r.bridged)
+        self.views_lbl.setText(f"{len(used)} video{'s' if len(used) != 1 else ''}"
+                               + (f" · {gaps} bridged" if gaps else ""))
         self._update_table()

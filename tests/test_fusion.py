@@ -5,6 +5,7 @@ from pigmotion.fusion import fuse, fuse_session, interpolate_track
 from pigmotion.session import Session, VideoEntry
 
 ANGLES = np.arange(0, 180, 20.0)
+LS = dict(smoothing=0.0, mu=0.0)   # no smoothing, no out-of-plane term: plain per-frame least squares
 
 
 def truth(L=120):
@@ -28,12 +29,15 @@ def project(xyz, angles, x_sign=1, flip_y=False, origin=(700.0, 500.0), noise=0.
 def test_recovers_noisy_trajectory():
     xyz = truth()
     tr = project(xyz, ANGLES, noise=0.5)
-    r = fuse(tr, ANGLES, fps=30.0, mm_per_px=0.1)
+    r = fuse(tr, ANGLES, fps=30.0, mm_per_px=0.1, **LS)
     # k=0 noise is shared by every later frame of a video, so allow a few sigma/sqrt(9)
     err = r.xyz_px - xyz
     # per-axis displacement noise: z ~ 0.5*sqrt(2)/3 = 0.24, x,y ~ 0.5*sqrt(2)*sqrt(2/9) = 0.33 -> RMS ~ 0.30
     assert 0.2 < np.sqrt(np.mean(err**2)) < 0.4
     assert np.all(np.abs(err) < 1.5)
+    # default fit: smoothing removes most of that noise
+    rs = fuse(tr, ANGLES, fps=30.0, mu=0.0)
+    assert np.sqrt(np.mean((rs.xyz_px - xyz) ** 2)) < 0.9 * np.sqrt(np.mean(err**2))   # k=0 bias stays
     np.testing.assert_allclose(r.xyz_mm, r.xyz_px * 0.1)
     np.testing.assert_allclose(r.t_s, np.arange(120) / 30)
     assert r.used.all() and (r.n_views == 9).all()
@@ -41,14 +45,14 @@ def test_recovers_noisy_trajectory():
     # displacement noise 0.71 px; residual keeps (n - p)/n of the variance: lateral 7/9, depth 8/9
     assert 0.5 < r.overall_lateral_rms_px < 0.75
     assert 0.55 < r.overall_depth_rms_px < 0.8
-    assert r.lateral_rms_px.shape == (9,)
+    assert r.lateral_rms_px.shape == (9,) and r.method == "smoothed-fit" and not r.bridged.any()
 
 
 def test_noiseless_exact_and_origin_zero():
     xyz = truth()
-    r = fuse(project(xyz, ANGLES), ANGLES)
+    r = fuse(project(xyz, ANGLES), ANGLES, **LS)
     np.testing.assert_allclose(r.xyz_px, xyz, atol=1e-9)
-    np.testing.assert_allclose(r.xyz_px[0], 0, atol=1e-12)
+    assert (r.xyz_px[0] == 0).all()
     assert r.overall_lateral_rms_px < 1e-9
 
 
@@ -56,7 +60,7 @@ def test_noiseless_exact_and_origin_zero():
 @pytest.mark.parametrize("flip_y", [False, True])
 def test_sign_conventions_roundtrip(x_sign, flip_y):
     xyz = truth()
-    r = fuse(project(xyz, ANGLES, x_sign, flip_y), ANGLES, x_sign=x_sign, flip_y=flip_y)
+    r = fuse(project(xyz, ANGLES, x_sign, flip_y), ANGLES, x_sign=x_sign, flip_y=flip_y, **LS)
     np.testing.assert_allclose(r.xyz_px, xyz, atol=1e-9)
 
 
@@ -66,9 +70,11 @@ def test_sign_conventions_concrete():
     tr[:, 1, 0] = 5.0
     tr[:, 1, 1] = 3.0
     ang = [0.0, 90.0]
-    assert np.allclose(fuse(tr, ang).xyz_px[1], [5, 5, 3])
-    assert np.allclose(fuse(tr, ang, x_sign=-1).xyz_px[1], [-5, -5, 3])  # image-left is +x
-    assert np.allclose(fuse(tr, ang, flip_y=True).xyz_px[1], [5, -5, 3])
+    assert np.allclose(fuse(tr, ang, **LS).xyz_px[1], [5, 5, 3])
+    assert np.allclose(fuse(tr, ang, x_sign=-1, **LS).xyz_px[1], [-5, -5, 3])  # image-left is +x
+    assert np.allclose(fuse(tr, ang, flip_y=True, **LS).xyz_px[1], [5, -5, 3])
+    mu = 0.25                                  # the out-of-plane term pulls both views' normals toward 0
+    assert np.allclose(fuse(tr, ang, smoothing=0.0, mu=mu).xyz_px[1], [5 / (1 + mu), 5 / (1 + mu), 3])
 
 
 def test_partial_and_degenerate():
@@ -76,26 +82,30 @@ def test_partial_and_degenerate():
     full = project(xyz, ANGLES)
     nan = np.full_like(full[0], np.nan)
 
-    only0 = fuse(full[:1], ANGLES[:1])
-    np.testing.assert_allclose(only0.xyz_px[:, 0], xyz[:, 0], atol=1e-9)
-    np.testing.assert_allclose(only0.xyz_px[:, 2], xyz[:, 2], atol=1e-9)
-    assert np.isnan(only0.xyz_px[:, 1]).all()
-    assert np.allclose(only0.lateral_residual_px, 0)
+    # one view: the in-plane point u a (the out-of-plane term, or minimum norm with mu = 0)
+    for kw in (LS, dict(smoothing=0.0)):
+        only0 = fuse(full[:1], ANGLES[:1], **kw)
+        np.testing.assert_allclose(only0.xyz_px[:, 0], xyz[:, 0], atol=1e-9)
+        np.testing.assert_allclose(only0.xyz_px[:, 2], xyz[:, 2], atol=1e-9)
+        np.testing.assert_allclose(only0.xyz_px[:, 1], 0, atol=1e-9)
+        assert np.allclose(only0.lateral_residual_px[:, 1:], 0)
 
     tr90 = project(xyz, [90.0])
-    only90 = fuse(tr90, [90.0])
-    assert np.isnan(only90.xyz_px[:, 0]).all()
+    only90 = fuse(tr90, [90.0], **LS)
+    np.testing.assert_allclose(only90.xyz_px[:, 0], 0, atol=1e-9)
     np.testing.assert_allclose(only90.xyz_px[:, 1], xyz[:, 1], atol=1e-9)
 
-    # 0 and 180 are collinear: x known (opposite image signs), y not
+    # 0 and 180 are collinear: x known (opposite image signs), y minimum norm 0
     a = np.array([0.0, 180.0])
-    r = fuse(project(xyz, a), a)
+    r = fuse(project(xyz, a), a, **LS)
     np.testing.assert_allclose(r.xyz_px[:, 0], xyz[:, 0], atol=1e-9)
-    assert np.isnan(r.xyz_px[:, 1]).all()
+    np.testing.assert_allclose(r.xyz_px[:, 1], 0, atol=1e-9)
 
-    # single oblique view: neither x nor y, z still known
-    r = fuse(project(xyz, [40.0]), [40.0])
-    assert np.isnan(r.xyz_px[:, :2]).all()
+    # single oblique view: u along its axis, z still known
+    r = fuse(project(xyz, [40.0]), [40.0], **LS)
+    u = xyz[:, 0] * np.cos(np.radians(40)) + xyz[:, 1] * np.sin(np.radians(40))
+    np.testing.assert_allclose(r.xyz_px[:, :2], np.outer(u, [np.cos(np.radians(40)), np.sin(np.radians(40))]),
+                               atol=1e-9)
     np.testing.assert_allclose(r.xyz_px[:, 2], xyz[:, 2], atol=1e-9)
 
     # video without k=0 contributes nothing; per-frame gaps reduce n_views
@@ -103,7 +113,7 @@ def test_partial_and_degenerate():
     tr[3] = nan
     tr[3, 5:] = full[3, 5:]
     tr[4, 10:12] = np.nan
-    r = fuse(tr, ANGLES)
+    r = fuse(tr, ANGLES, **LS)
     assert not r.used[3] and np.isnan(r.lateral_rms_px[3])
     assert r.n_views[10] == 7 and r.n_views[0] == 8
     np.testing.assert_allclose(r.xyz_px, xyz, atol=1e-9)
@@ -151,7 +161,7 @@ def test_fuse_session_stride_piecewise_linear():
     knots[0] = 0
     xyz = np.column_stack([np.interp(np.arange(L), req, knots[:, d]) for d in range(3)])
     s = _session_with_clicks(xyz, ANGLES, stride)
-    r = fuse_session(s)
+    r = fuse_session(s, **LS)
     np.testing.assert_allclose(r.xyz_px, xyz, atol=1e-9)
     assert r.fps == 30.0 and r.xyz_mm is None
 
@@ -167,3 +177,4 @@ def test_fuse_session_excludes_incomplete():
     r2 = fuse_session(s, include_incomplete=True)
     assert r2.used[5] and not r2.used[1]
     assert r.lateral_rms_px[2] > 1  # the bad click shows up in QA
+    assert np.isfinite(r.xyz_px).all() and np.isfinite(r2.xyz_px).all()
