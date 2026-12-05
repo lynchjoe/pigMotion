@@ -78,6 +78,9 @@ def test_play_advances_loops_and_stops_when_hidden(app):
     p.show()
     p.slider.setValue(3)
     assert p.view.frame == 3
+    p.view.set_frame(5)
+    p._tick()
+    assert p.view.frame == 1                                   # closed loop: L-1 is frame 0, so play wraps to 1
     p.view.set_frame(9)                                        # wraps
     assert p.view.frame == 3 and p.slider.value() == 3
     pump(5)

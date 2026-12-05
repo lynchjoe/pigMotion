@@ -124,7 +124,8 @@ def main() -> None:
     settle(win, cp.canvas)
     cp.rate.setValue(2)
     c = cp.canvas
-    track = [c.to_widget(QPointF(700 + 6 * j, 560 + 8 * j)).toPoint() for j in range(4)]
+    # starts on video 4's synthetic frame-0 point (walkthrough.synthetic_click), so its loop still closes
+    track = [c.to_widget(QPointF(726 + 3 * j, 584 + 4 * j)).toPoint() for j in range(4)]
     QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, track[0])
     wait_until(lambda: cp.run is not None, 5, "hold to start")
     for q in track[1:3]:

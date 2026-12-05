@@ -20,7 +20,7 @@ def _session(scale: bool):
     return s
 
 
-LS = dict(smoothing=0.0, mu=0.0)
+LS = dict(smoothing=0.0, mu=0.0, closed=False)   # the 5-frame fixture ends displaced
 
 
 def test_export_with_scale(tmp_path):
@@ -36,8 +36,10 @@ def test_export_with_scale(tmp_path):
     assert d["videos"][1]["clicks"]["4"] == [108.0, 70.0]
     assert d["conventions"]["x_sign"] == 1 and d["residuals"]["used_videos"] == [0, 1]
     f = d["fusion"]
-    assert f["method"] == "smoothed-fit" and f["smoothing_s4"] == 0.0 and f["slice_mm"] == 3.0
+    assert f["method"] == "smoothed-fit-dead-zone" and f["smoothing_s4"] == 0.0 and f["slice_mm"] == 3.0
     assert len(f["half_extent_px"]) == len(f["mu"]) == 2 and not f["feature_width_measured"]
+    np.testing.assert_allclose(f["half_extent_px"], [s.half_extent_px(i) for i in range(2)])
+    assert f["pull_iterations"] == r.pull_iterations
     assert d["videos"][0]["hidden"] == [] and d["videos"][0]["feature_width_px"] is None
     # fusion can be redone from the JSON
     r2 = fuse_session(Session.from_dict(d["session"]), **LS)
@@ -49,7 +51,7 @@ def test_export_without_scale_and_nan(tmp_path):
     s.remove_click(1, 4)   # video 90 incomplete -> left out
     s.set_hidden(0, 2)
     s.set_hidden(0, 3)     # video 0: no position at k = 2, 3 -> bridged, n_views 0
-    r = fuse_session(s)
+    r = fuse_session(s, closed=False)
     c, _ = export(s, r, tmp_path / "t.csv")
     rows = list(csv.reader(c.open()))
     assert rows[0] == ["frame", "t_s", "x_px", "y_px", "z_px", "n_views"]

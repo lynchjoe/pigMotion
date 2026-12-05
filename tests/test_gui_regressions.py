@@ -310,7 +310,9 @@ def test_B13_export_caveats(win, tmp_path, answers):
     cav = rp.export_caveats()
     assert cav[0].startswith("Only 1 of 3 videos are fused (000_cropped.mp4)")
     assert "020_cropped.mp4, 040_cropped.mp4" in cav[0]
-    assert len(cav) == 1                                  # a lone 0° video gives its in-plane x/y: no caveat
+    # a lone 0° video: motion perpendicular to its plane (y) is not observed -- said in caveat and checklist
+    assert len(cav) == 2 and cav[1].startswith("Only one probe angle (0°): motion perpendicular")
+    assert "Only one probe angle (0°)" in rp.check_lbl.text()
     assert "Fused from 1 of 3 videos: 0°" in rp.used_lbl.text()
     # the button path (asks, Cancel writes nothing) is test_fixround_review::test_B13_export_button_...
 
@@ -400,7 +402,12 @@ def test_C7_C8_results_before_orientation_and_single_video_rms(win, tmp_path):
     click_videos(win, [0])
     wait_until(lambda: cp.result is not None and int(cp.result.used.sum()) == 1, 5, "live fusion")
     done, lat, dep = cp.table_values()[0]           # one view: fit residuals still measure pick noise
-    assert done == "✓" and 0 < float(lat) < 3 and 0 < float(dep) < 3
+    from pigmotion.fusion import fuse_session
+    ref = fuse_session(s, include_incomplete=True)   # what the live panel fuses, computed independently
+    assert (done, lat, dep) == ("✓", f"{ref.lateral_rms_px[0]:.2f}", f"{ref.depth_rms_px[0]:.2f}")
+    # the synthetic picks carry 1.2 px noise (walkthrough.click_videos); the residuals the fit leaves are a
+    # fraction of that, never more
+    assert 0.05 < ref.lateral_rms_px[0] < 1.2 and 0.05 < ref.depth_rms_px[0] < 1.2
     win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     assert rp.banner.isVisible() and "x/y sign provisional" in rp.banner.text()

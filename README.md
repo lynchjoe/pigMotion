@@ -126,7 +126,9 @@ instruction and Back / Next buttons.
    to ±89°), scroll / pinch zooms, double-click resets. Faint grids and the
    path's shadows on the three back planes help read depth; the origin (frame
    0) is a hollow dot; bridged stretches are dashed. Play/pause loops at
-   0.25×–2× real time (from fps) with a fading trail; the slider scrubs.
+   0.25×–2× real time (from fps) with a fading trail; the slider scrubs. The
+   loop wraps from the last frame to frame 1 (the last frame is frame 0), so
+   playback has no jump or pause at the seam.
    *Probe planes* shows each video's image plane through the z axis, highlighting
    the planes that see the feature at the current frame. Playback stops when
    the tab or page is hidden.
@@ -312,34 +314,87 @@ Smoothed whole-breath fit. Per video i: lateral axis aᵢ = (cos θᵢ, sin θ�
 V_k = videos whose resolved state at k is a position (clicked or
 interpolated); uᵢₖ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢₖ = pyᵢ(k) − pyᵢ(0).
 
-    x/y:  min over p_k = (x_k, y_k), p_0 = 0 (eliminated, not a weight)
-          Σ_k Σ_{i∈V_k} (aᵢ·p_k − uᵢₖ)²  +  Σ_k Σ_{i∈V_k} μᵢ (nᵢ·p_k)²  +  λ Σ_k |p_{k+1} − 2p_k + p_{k−1}|²
-    z:    min Σ_k Σ_{i∈V_k} (z_k − wᵢₖ)²  +  λ Σ_k (z_{k+1} − 2z_k + z_{k−1})²,   z_0 = 0
+    x/y:  min over p_k = (x_k, y_k), p_0 = p_{L−1} = 0 (eliminated, not weights)
+          Σ_k Σ_{i∈V_k} (aᵢ·p_k − uᵢₖ)²  +  Σ_k Σ_{i∈V_k} μᵢ max(0, |nᵢ·p_k| − hᵢ)²  +  λ Σ_j |p_{j+1} − 2p_j + p_{j−1}|²
+    z:    min Σ_k Σ_{i∈V_k} (z_k − wᵢₖ)²  +  λ Σ_j (z_{j+1} − 2z_j + z_{j−1})²,   z_0 = z_{L−1} = 0
+
+- **Closed loop (always on).** The breath is a cycle: frame L−1 is frame 0.
+  The unknowns are N = L−1 distinct points 0..L−2 with index L−1 ≡ 0, so the
+  free unknowns are frames 1..L−2. The smoothness sum has one stencil per
+  cycle point, N in all, indices mod N:
+  centres j = 1..L−3 as before; centre L−2: (p_{L−3}, p_{L−2}, p_{L−1} = p_0);
+  centre 0 (the seam, same as centre L−1): (p_{L−2}, p_0, p_1). The open fit
+  had centres 1..L−2 with p_{L−1} free; the closed one adds the seam stencil, so
+  velocity joins across the wrap. Still a sum of squared second differences on
+  a uniform grid, so λ = smoothing·fps⁴ stays frame-rate independent. All
+  clicks up to L−1 stay in the objective as data, including clicks at L−1 off
+  the origin (a video with a shorter breath still at rest there): they only touch
+  the fixed p_0, so the constraint wins and the smoothness term spreads the
+  mismatch over the frames near the end and the start. Per-video residual RMS
+  is reported on the closed fit, so it includes that mismatch near the seam, by
+  design; σ is measured on the open fit instead (below), because the mismatch is
+  not pick noise. Frame L−1 is never "bridged" (it is pinned); gaps on either
+  side of the seam are bridged through it. With λ = 0 the frames decouple and
+  the last frame is simply 0.
+- **Closure gap** (QA): where the open fit (centres 1..L−2, p_{L−1} free, same
+  λ and μ) would end, per axis and as a distance (px, mm). The Results checklist
+  warns above 1 mm (5 px without a scale) and names the video whose own
+  last-frame click is farthest from its frame-0 click (`last_offset_px`).
 
 - **λ** = `smoothing` · fps⁴, `smoothing` in s⁴ (session, default 1e-3; the
   Results slider is log scale 1e-6–1). Writing the objective as integrals over
   time (∫ data dt + λ_c ∫|p''|² dt) and discretising gives λ = λ_c·fps⁴, so one
   value smooths the same in seconds at any frame rate (cutoff ≈
-  (n_views/λ_c)^¼ / 2π Hz; 1e-3 → ≈ 0.9 Hz with one view). On the synthetic demo
-  1e-3 keeps the breath amplitude within 2 % (worst axis 1.5 % with hidden
-  stretches) while cutting pick noise 2–5×.
-- **μᵢ** = (σ / hᵢ)², clamped to [1e-4, 1]: "a video that sees the feature has
-  it within hᵢ of its plane". σ = pick noise: the lateral data-term RMS of a
-  first pass with σ = 3 px (needs ≥ 20 residuals, clamped to 0.2–20 px; else 3 px).
+  (n_views/λ_c)^¼ / 2π Hz; 1e-3 → ≈ 0.9 Hz with one view). The smoothing
+  itself costs under 2 % of a breath's amplitude at 1e-3 (with μ = 0) while
+  cutting pick noise 2–5×.
+- **Dead zone (in-plane term).** A video that sees the feature has it within
+  hᵢ of its image plane, so the term is zero while |nᵢ·p_k| ≤ hᵢ and
+  μᵢ (|nᵢ·p_k| − hᵢ)² beyond: convex and piecewise quadratic. Weight: μᵢ = (σ/hᵢ)²,
+  clamped to [1e-4, 1] (an excess of hᵢ costs as much as one pick-noise σ in the
+  data term). σ = pick noise: the lateral data-term RMS of a first pass with
+  σ = 3 px, run on the **open** fit (needs ≥ 20 residuals, clamped to 0.2–20 px;
+  else 3 px). The closed fit then uses the resulting μ.
+- **Active-set solve.** Start from the μ = 0 fit. Each round, every seen (i, k)
+  with |nᵢ·p_k| > hᵢ contributes μᵢ (nᵢ·p_k − s·hᵢ)² with s = sign(nᵢ·p_k) (a pull
+  back to the zone's edge, not to the plane); the rest contribute nothing.
+  Re-solve until the active set and signs repeat, at most 25 rounds
+  (`PULL_MAX_ITER`). Deterministic and never raises. Typical: 0 rounds when
+  everything is inside the zones, 1–2 on the demo, 5–16 for a long single-view
+  stretch drifting out (more rounds with larger μ). The σ pass and the open fit
+  for the closure gap run the same loop. A single-view stretch inside the zone gets
+  no perpendicular information except smoothness (λ = 0: the minimum-norm, in-plane
+  point); one whose smooth continuation leaves the zone is held at about hᵢ.
+- **Measured** (tests/test_fusion_truth.py, smooth closed breath, 9 views, pick
+  noise 3 px, mean of 6 seeds, x/y/z amplitude gain):
+
+  | case | quadratic pull (before) | dead zone (now) |
+  |---|---|---|
+  | all views see it | 0.931 / 0.934 / 0.999 | 0.998 / 1.001 / 0.999 |
+  | mixed visibility | 0.971 / 1.054 / 1.012 | 0.960 / 1.099 / 1.012 |
+  | 12 frames unseen | 0.940 / 0.938 / 0.998 | 1.007 / 1.005 / 0.998 |
+
+  All-views gain stays within 2 % for σ = 2, 3 and 5 px (tests/test_fusion_deadzone.py).
+  Mixed visibility with noisy picks is **not** within 2 % (y +10 %, strict xfail
+  in tests/test_fusion_truth.py): single-view frames have no perpendicular data
+  inside the zone, and which view sees the feature depends on where it truly is.
 - **hᵢ** = √((w(θᵢ + 90°)/2)² + (slice/2)²): half the feature width seen
   perpendicular to video i's plane (measured widths interpolated over angle; 5 mm
   if none measured) combined with half the slice thickness (`slice_mm`, default
   3 mm). mm → px with the scale, or 0.2 mm/px without one. Defaults: h ≈ 14.6 px.
 - **Bridged** frames: no video sees the feature (V_k empty). The smoothness term
-  carries the path through (cubic through gaps, linear past the ends, so it keeps
-  the entry velocity); they are flagged (`bridged`, `n_views` = 0), drawn dashed
+  carries the path through (cubic through gaps, including gaps across the seam,
+  so it keeps the entry velocity); they are flagged (`bridged`, `n_views` = 0), drawn dashed
   and listed in the checklist. Not a blocker.
-- Solved densely with numpy (≈ 1.5 ms for the 9-video demo, L = 131); with λ = 0
+- Solved densely with numpy (≈ 2–3.5 ms for the 9-video demo, L = 131, closed
+  fit plus the open σ pass and the open fit for the closure gap, active set
+  included); with λ = 0
   frame by frame (pseudo-inverse); singular systems (e.g. λ = 0 and one view, or
-  gaps) give the minimum-norm solution, never an exception. One view gives its
-  in-plane point u·a. λ = 0 and μ = 0 is plain per-frame least squares.
+  gaps) give the minimum-norm solution, never an exception. One view inside its
+  zone gives its in-plane point u·a. μ = 0 (no dead-zone term) with λ = 0 is
+  plain per-frame least squares.
 
-- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, fps=30.0, mm_per_px=None, names=None, smoothing=1e-3, half_extent_px=None, sigma_px=None, mu=None) -> FusionResult`:
+- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, fps=30.0, mm_per_px=None, names=None, smoothing=1e-3, half_extent_px=None, sigma_px=None, mu=None, closed=True) -> FusionResult`:
   NaN = no position. A video has a position at k if its track is finite at k
   and at 0. `mu` overrides μ (unclamped, no first pass); `sigma_px` fixes σ.
 - `fuse_session(session, include_incomplete=False, **overrides)`: only complete
@@ -354,8 +409,12 @@ video is used), `xyz_mm`, `mm_per_px`, `fps`, `angles_deg`, `used`, `tracks_px`,
 `u_px`, `w_px`, `lateral_residual_px` (aᵢ·p − u) and `depth_residual_px` (z − w)
 (V, L) where the video sees the feature (k ≥ 1), `lateral_rms_px`,
 `depth_rms_px`, `overall_*`, `n_views`, `bridged`, `mu`, `half_extent_px`,
-`sigma_px`, `sigma_measured`, `smoothing`, `method` ("smoothed-fit");
-`bridged_frames()`, `summary()`.
+`sigma_px`, `sigma_measured`, `smoothing`, `method` ("smoothed-fit-dead-zone"),
+`closed`, `closure_gap_px (3,)`, `last_offset_px (V, 2)` (each video's (u, w)
+at L−1); `closure_gap_norm_px`, `closure_warning()`, `bridged_frames()`,
+`pull_iterations` (active-set rounds); `summary()` (adds `pull_iterations`, `closed`, `closure_gap_px`/`_mm`/`_norm_px`,
+`closure_warning`, `last_frame_offset_px`). `fuse(..., closed=False)` /
+`fuse_session(s, closed=False)` run the open fit (tests and the gap; no UI).
 
 ### `pigmotion.export`
 
@@ -363,12 +422,15 @@ video is used), `xyz_mm`, `mm_per_px`, `fps`, `angles_deg`, `used`, `tracks_px`,
   `name.csv` and `name.json` (both atomic).
 - `write_csv(result, path)`: columns `frame, t_s, x_px, y_px, z_px`, plus
   `x_mm, y_mm, z_mm` when a scale is set, then `n_views` (videos seeing the
-  feature; 0 = bridged); NaN → empty cell.
+  feature; 0 = bridged, except the pinned last row); NaN → empty cell. L rows; the
+  last row is exactly 0, 0, 0 (closed loop).
 - `write_metadata_json(session, result, path)` (`version: 2`): per-video name,
   path, angle, start/end, clicks, `hidden`, `required_indices`, `data_length`,
   `position_frames`, `feature_width_px`, used flag; L, stride, `grid_indices`,
-  fps; `fusion` (method, `smoothing_s4`, `lambda_per_frame`, `slice_mm`,
+  fps; `fusion` (method `smoothed-fit-dead-zone`, `smoothing_s4`, `lambda_per_frame`, `slice_mm`,
+  `pull_iterations`,
   `sigma_px`, `sigma_measured`, per-video `half_extent_px` and `mu`,
   `feature_width_measured`, the formulas); sign conventions; scale; residual
-  summary (incl. `bridged_frames`); and the full `session` dict, so
+  summary (incl. `bridged_frames`, the closure gap and per-video last-frame
+  offsets); and the full `session` dict, so
   `fuse_session(Session.from_dict(d["session"]))` reproduces the trajectory.

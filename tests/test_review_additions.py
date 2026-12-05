@@ -15,7 +15,10 @@ from pigmotion.fusion import fuse, fuse_session, interpolate_track
 from pigmotion.session import Session, VideoEntry
 
 C45 = math.sqrt(0.5)
-LS = dict(smoothing=0.0, mu=0.0)   # plain per-frame least squares (fusion.py: lam = 0, no out-of-plane term)
+# plain per-frame least squares (fusion.py: lam = 0, no out-of-plane term) with an open end: these
+# fixtures end on the displaced frame, which the closed loop would pin to the origin
+LS = dict(smoothing=0.0, mu=0.0, closed=False)
+OPEN = dict(closed=False)
 
 
 def _two_frame(*per_video):
@@ -40,19 +43,19 @@ def _session(angles, L=5, fps=30.0, **kw):
 
 def test_signs_single_views_by_hand():
     # 0 deg video, feature 4 px image-right and 3 px down
-    r = fuse(_two_frame((4, 3)), [0.0])
+    r = fuse(_two_frame((4, 3)), [0.0], **OPEN)
     assert r.xyz_px[1, 0] == pytest.approx(4.0) and r.xyz_px[1, 2] == pytest.approx(3.0)
     assert r.xyz_px[1, 1] == pytest.approx(0.0, abs=1e-12)        # one view: its in-plane point
-    assert fuse(_two_frame((4, 3)), [0.0], x_sign=-1).xyz_px[1, 0] == pytest.approx(-4.0)
+    assert fuse(_two_frame((4, 3)), [0.0], x_sign=-1, **OPEN).xyz_px[1, 0] == pytest.approx(-4.0)
     # 90 deg video, image-right -> +y; flipped -> -y
-    r = fuse(_two_frame((4, 3)), [90.0])
+    r = fuse(_two_frame((4, 3)), [90.0], **OPEN)
     assert r.xyz_px[1, 0] == pytest.approx(0.0, abs=1e-12) and r.xyz_px[1, 1] == pytest.approx(4.0)
-    assert fuse(_two_frame((4, 3)), [90.0], flip_y=True).xyz_px[1, 1] == pytest.approx(-4.0)
+    assert fuse(_two_frame((4, 3)), [90.0], flip_y=True, **OPEN).xyz_px[1, 1] == pytest.approx(-4.0)
     # 180 deg: image-right is -x;  270 deg: image-right is -y (unflipped)
-    assert fuse(_two_frame((4, 0)), [180.0]).xyz_px[1, 0] == pytest.approx(-4.0)
-    assert fuse(_two_frame((4, 0)), [270.0]).xyz_px[1, 1] == pytest.approx(-4.0)
+    assert fuse(_two_frame((4, 0)), [180.0], **OPEN).xyz_px[1, 0] == pytest.approx(-4.0)
+    assert fuse(_two_frame((4, 0)), [270.0], **OPEN).xyz_px[1, 1] == pytest.approx(-4.0)
     # moving up is -z
-    assert fuse(_two_frame((0, -2)), [0.0]).xyz_px[1, 2] == pytest.approx(-2.0)
+    assert fuse(_two_frame((0, -2)), [0.0], **OPEN).xyz_px[1, 2] == pytest.approx(-2.0)
 
 
 @pytest.mark.parametrize("x_positive,flip_y,expect", [
@@ -72,7 +75,7 @@ def test_signs_through_session(x_positive, flip_y, expect):
 # -- fusion maths, hand values ----------------------------------------------------
 
 def test_z_is_mean_of_views():
-    r = fuse(_two_frame((0, 1), (0, 2), (0, 6)), [0.0, 60.0, 120.0])
+    r = fuse(_two_frame((0, 1), (0, 2), (0, 6)), [0.0, 60.0, 120.0], **OPEN)
     assert r.xyz_px[1, 2] == pytest.approx(3.0)
     np.testing.assert_allclose(r.depth_residual_px[:, 1], [2, 1, -3])          # z - w
     np.testing.assert_allclose(r.depth_rms_px, [2, 1, 3])                     # k=0 (0 by construction) left out
@@ -99,7 +102,7 @@ def test_angles_above_180_and_nonuniform():
 
 def test_duplicate_and_opposite_angles():
     # 0, 0, 180 are collinear along x; consistent picks give x, and y = 0 (minimum norm / out-of-plane term)
-    for kw in (LS, {}):
+    for kw in (LS, OPEN):
         r = fuse(_two_frame((5, 0), (5, 0), (-5, 0)), [0.0, 0.0, 180.0], **kw)
         assert r.xyz_px[1, 0] == pytest.approx(5.0) and r.xyz_px[1, 1] == pytest.approx(0.0, abs=1e-12)
 
@@ -110,7 +113,7 @@ def test_nearly_parallel_axes():
     r = fuse(tr, [0.0, 0.5], **LS)
     assert r.xyz_px[1, 0] == pytest.approx(5.0)
     assert r.xyz_px[1, 1] == pytest.approx(5 * (1 - math.cos(math.radians(0.5))) / math.sin(math.radians(0.5)))
-    assert np.isfinite(fuse(tr, [0.0, 0.5]).xyz_px).all()
+    assert np.isfinite(fuse(tr, [0.0, 0.5], **OPEN).xyz_px).all()
 
 
 def test_noise_scales_like_sigma_over_sqrt_n():
@@ -145,7 +148,7 @@ def test_interpolation_uses_true_knot_spacing_with_off_stride_click():
     assert s.required_indices() == [0, 5, 6]
     for k, px in [(0, 0.0), (1, 10.0), (5, 14.0), (6, 14.0)]:   # k=1 is an extra click
         s.set_click(0, k, 100 + px, 0)
-    r = fuse_session(s, smoothing=0.0)
+    r = fuse_session(s, smoothing=0.0, closed=False)
     np.testing.assert_allclose(r.xyz_px[:, 0], [0, 10, 11, 12, 13, 14, 14])
 
 
@@ -294,7 +297,7 @@ def test_export_csv_precision(tmp_path):
     s = _session([0.0], L=2, x_positive="right")
     s.set_click(0, 0, 0.0, 0.0)
     s.set_click(0, 1, 1234.5678, 0.001234)
-    c, _ = export(s, fuse_session(s), tmp_path / "p.csv")
+    c, _ = export(s, fuse_session(s, closed=False), tmp_path / "p.csv")
     row = list(csv.DictReader(c.open()))[1]
     assert float(row["x_px"]) == pytest.approx(1234.5678, abs=0.01)
     assert float(row["z_px"]) == pytest.approx(0.001234, rel=1e-4)

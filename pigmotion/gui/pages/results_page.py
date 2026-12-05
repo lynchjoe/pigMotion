@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QFileDialog, Q
                                QSlider, QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ...export import csv_columns, export
-from ...fusion import FusionResult, fuse_session
+from ...fusion import CLOSURE_WARN_MM, CLOSURE_WARN_PX, FusionResult, fuse_session
 from ...session import DEFAULT_FEATURE_WIDTH_MM, Stage
 from .. import theme, widgets
 from ..plots import PathPlot, TracePlot
@@ -167,7 +167,7 @@ class ResultsPage(Page):
         lo, hi, st = LOG_LAMBDA
         self.lam.setRange(round(lo / st), round(hi / st))
         self.lam.setToolTip("λ (log scale): weight of the trajectory's curvature against the clicks. Larger = "
-                            "smoother; the default keeps a breath's amplitude within 2 %.")
+                            "smoother; the default smoothing alone costs under 2 % of a breath's amplitude.")
         self.lam.valueChanged.connect(self._lam_moved)
         fl.addWidget(self.lam)
         sr = QHBoxLayout()
@@ -241,6 +241,7 @@ class ResultsPage(Page):
         bottom.setSpacing(10)
         rc, rl = card("Fit residuals (pick noise, px)")
         self.res_lbl = label("", "small", wrap=True)
+        self.res_lbl.setTextFormat(Qt.RichText)
         rl.addWidget(self.res_lbl)
         self.res_table = QTableWidget(0, 3)
         self.res_table.setHorizontalHeaderLabels(["Video", "Lateral", "Depth"])
@@ -382,7 +383,11 @@ class ResultsPage(Page):
                     return "—"
                 return f"{v:.2f}" + (" px" + (f" ({v * r.mm_per_px:.3f} mm)" if mm else "") if units else "")
             nu = len(used)
-            self.res_lbl.setText(f"Overall lateral {f(r.overall_lateral_rms_px)}  ·  depth {f(r.overall_depth_rms_px)}")
+            self.res_lbl.setText(f"Overall lateral {f(r.overall_lateral_rms_px)}  ·  depth {f(r.overall_depth_rms_px)}"
+                                 f"<br>Loop closure gap {self.closure_text(r)}")
+            self.res_lbl.setToolTip("Closure gap: where the fit would end if it were not forced to close (same "
+                                    "settings). The closed fit absorbs it near the end and start of the breath, "
+                                    "so the residuals there include it.")
             self.res_table.setRowCount(nu)
             for row, i in enumerate(used):
                 for c, txt in enumerate((self.ctrl.angle_label(i), f(r.lateral_rms_px[i], units=False),
@@ -406,6 +411,7 @@ class ResultsPage(Page):
         comp = s.complete_videos()
         gaps = r.bridged_frames() if r is not None else []
         widths = s.measured_widths()
+        closure = None if r is None or not np.isfinite(r.closure_gap_norm_px) else not r.closure_warning()
         items = [
             (L is not None, f"Synced slice: L = {L} frames" if L else "Start/end frames incomplete", bad_c, Stage.START),
             (len(comp) == len(s.videos), f"{len(comp)} of {len(s.videos)} videos fully labelled"
@@ -419,9 +425,16 @@ class ResultsPage(Page):
             (s.scale.mm_per_px is not None,
              f"Scale {s.scale.mm_per_px:.4f} mm/px" if s.scale.mm_per_px else "No scale: px columns only",
              warn_c, Stage.SCALE),
+            (closure, (f"Breath closes: open fit would end {self.closure_text(r, False)} from the start" if closure else
+                       f"Loop closure gap {self.closure_text(r, False)} (over "
+                       f"{f'{CLOSURE_WARN_MM:g} mm' if r and r.mm_per_px else f'{CLOSURE_WARN_PX:g} px'}): "
+                       f"{self.closure_culprit(r)}") if closure is not None else "", warn_c, Stage.END),
             (bool(widths), f"Feature width measured in {len(widths)} of {len(s.videos)} videos" if widths else
              f"Feature width not measured — using default ({DEFAULT_FEATURE_WIDTH_MM:g} mm)", warn_c, Stage.WIDTH),
         ]
+        one = self.single_axis_note()
+        if one:
+            items.insert(2, (False, one, warn_c, Stage.CLICK))
         items = [it for it in items if it[0] is not None]
         self.check_lbl.setText("<br>".join(
             f"<span style='color:{ok_c if ok else col}'>{'✓' if ok else ('✕' if col == bad_c else '!')}</span>"
@@ -431,6 +444,35 @@ class ResultsPage(Page):
         self.block_lbl.setText("Export blocked: " + "; ".join(f"{why} — {self._a(st, 'fix')}" for why, st in block)
                                if block else "")
         self.block_lbl.setVisible(bool(block))
+
+    def single_axis_note(self) -> str:
+        """'' unless every fused video lies on one probe axis (mod 180): then x/y perpendicular to it is not
+        observed, only pulled toward that plane by the fit."""
+        r, s = self.result, self.s
+        if r is None or not r.used.any():
+            return ""
+        used = [i for i in range(len(s.videos)) if r.used[i]]
+        if len({round(s.videos[i].angle_deg % 180, 6) for i in used}) > 1:
+            return ""
+        return (f"Only one probe angle ({self.ctrl.angle_label(used[0])}): motion perpendicular to its image "
+                "plane is not measured")
+
+    def closure_text(self, r: FusionResult, axes: bool = True) -> str:
+        g = r.closure_gap_px
+        mm = r.mm_per_px
+        txt = f"{np.linalg.norm(g):.2f} px" + (f" ({np.linalg.norm(g) * mm:.2f} mm)" if mm else "")
+        if axes:
+            txt += " · x {:+.2f}, y {:+.2f}, z {:+.2f} px".format(*g)
+        return txt
+
+    def closure_culprit(self, r: FusionResult) -> str:
+        """The video whose own last-frame click is farthest from its frame-0 click."""
+        off = np.linalg.norm(r.last_offset_px, axis=1)
+        if not np.isfinite(off).any():
+            return "check the end frames"
+        i = int(np.nanargmax(off))
+        mm = f" = {off[i] * r.mm_per_px:.2f} mm" if r.mm_per_px else ""
+        return f"largest last-frame offset {self.ctrl.angle_label(i)} ({off[i]:.1f} px{mm}); check the end frames"
 
     def _default_name(self) -> str:
         p = self.ctrl.path
@@ -456,6 +498,9 @@ class ResultsPage(Page):
             used = [s.videos[i].name for i in range(len(s.videos)) if r.used[i]]
             out.append(f"Only {len(used)} of {len(s.videos)} videos are fused ({', '.join(used)}); "
                        f"left out as incomplete: {', '.join(excl)}.")
+        one = self.single_axis_note()
+        if one:
+            out.append(one + ": x/y there come only from the fit's pull toward that plane.")
         gaps = r.bridged_frames()
         if gaps:
             out.append(f"{len(gaps)} frame{'s' if len(gaps) != 1 else ''} ({_ranges(gaps)}) are not seen in any fused "

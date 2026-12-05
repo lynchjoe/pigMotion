@@ -5,7 +5,9 @@ from pigmotion.fusion import fuse, fuse_session, interpolate_track
 from pigmotion.session import Session, VideoEntry
 
 ANGLES = np.arange(0, 180, 20.0)
-LS = dict(smoothing=0.0, mu=0.0)   # no smoothing, no out-of-plane term: plain per-frame least squares
+# no smoothing, no out-of-plane term, open end: plain per-frame least squares (the projected test paths do
+# not return to the origin; tests/test_fusion_closed.py covers the closed loop)
+LS = dict(smoothing=0.0, mu=0.0, closed=False)
 
 
 def truth(L=120):
@@ -36,7 +38,7 @@ def test_recovers_noisy_trajectory():
     assert 0.2 < np.sqrt(np.mean(err**2)) < 0.4
     assert np.all(np.abs(err) < 1.5)
     # default fit: smoothing removes most of that noise
-    rs = fuse(tr, ANGLES, fps=30.0, mu=0.0)
+    rs = fuse(tr, ANGLES, fps=30.0, mu=0.0, closed=False)
     assert np.sqrt(np.mean((rs.xyz_px - xyz) ** 2)) < 0.9 * np.sqrt(np.mean(err**2))   # k=0 bias stays
     np.testing.assert_allclose(r.xyz_mm, r.xyz_px * 0.1)
     np.testing.assert_allclose(r.t_s, np.arange(120) / 30)
@@ -45,7 +47,7 @@ def test_recovers_noisy_trajectory():
     # displacement noise 0.71 px; residual keeps (n - p)/n of the variance: lateral 7/9, depth 8/9
     assert 0.5 < r.overall_lateral_rms_px < 0.75
     assert 0.55 < r.overall_depth_rms_px < 0.8
-    assert r.lateral_rms_px.shape == (9,) and r.method == "smoothed-fit" and not r.bridged.any()
+    assert r.lateral_rms_px.shape == (9,) and r.method == "smoothed-fit-dead-zone" and not r.bridged.any()
 
 
 def test_noiseless_exact_and_origin_zero():
@@ -73,8 +75,11 @@ def test_sign_conventions_concrete():
     assert np.allclose(fuse(tr, ang, **LS).xyz_px[1], [5, 5, 3])
     assert np.allclose(fuse(tr, ang, x_sign=-1, **LS).xyz_px[1], [-5, -5, 3])  # image-left is +x
     assert np.allclose(fuse(tr, ang, flip_y=True, **LS).xyz_px[1], [5, -5, 3])
-    mu = 0.25                                  # the out-of-plane term pulls both views' normals toward 0
-    assert np.allclose(fuse(tr, ang, smoothing=0.0, mu=mu).xyz_px[1], [5 / (1 + mu), 5 / (1 + mu), 3])
+    mu = 0.25          # dead zone: 5 px off each plane is inside h = 14.6 px (default) -> no pull at all
+    assert np.allclose(fuse(tr, ang, smoothing=0.0, mu=mu, closed=False).xyz_px[1], [5, 5, 3])
+    # h = 2 px: both offsets exceed it; each pulled toward +-h, not toward 0: x = (5 + 2 mu) / (1 + mu)
+    r = fuse(tr, ang, smoothing=0.0, mu=mu, closed=False, half_extent_px=2.0)
+    assert np.allclose(r.xyz_px[1], [(5 + 2 * mu) / (1 + mu)] * 2 + [3]) and r.pull_iterations == 1
 
 
 def test_partial_and_degenerate():
@@ -83,7 +88,7 @@ def test_partial_and_degenerate():
     nan = np.full_like(full[0], np.nan)
 
     # one view: the in-plane point u a (the out-of-plane term, or minimum norm with mu = 0)
-    for kw in (LS, dict(smoothing=0.0)):
+    for kw in (LS, dict(smoothing=0.0, closed=False)):
         only0 = fuse(full[:1], ANGLES[:1], **kw)
         np.testing.assert_allclose(only0.xyz_px[:, 0], xyz[:, 0], atol=1e-9)
         np.testing.assert_allclose(only0.xyz_px[:, 2], xyz[:, 2], atol=1e-9)

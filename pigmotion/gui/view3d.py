@@ -204,9 +204,8 @@ class Trajectory3D(QWidget):
             p.drawEllipse(S(self.xyz[0]), 4, 4)
         n = len(self.xyz)
         acc = theme.color("accent")
-        for j in range(TRAIL, 0, -1):
-            k = self.frame - j
-            if k < 0 or not np.isfinite(self.xyz[k]).all():
+        for j, k in self.trail_frames():
+            if not np.isfinite(self.xyz[k]).all():
                 continue
             c = QColor(acc)
             c.setAlpha(int(200 * (1 - j / TRAIL)))
@@ -226,6 +225,19 @@ class Trajectory3D(QWidget):
         p.drawText(QRectF(8, self.height() - 18, self.width() - 16, 16), Qt.AlignRight | Qt.AlignVCenter,
                    "drag: rotate · scroll: zoom · double-click: reset")
         p.end()
+
+    def trail_frames(self) -> list[tuple[int, int]]:
+        """(age j, frame k) of the fading trail, oldest first. Closed loop: frame L-1 is frame 0, so the
+        trail continues backwards from frame 0 into L-2, L-3, ... (never repeating frame 0 as L-1)."""
+        n = len(self.xyz)
+        out = []
+        for j in range(TRAIL, 0, -1):
+            k = self.frame - j
+            if k < 0 and n > 2:
+                k += n - 1
+            if 0 <= k < n:
+                out.append((j, k))
+        return out
 
     def _polyline(self, p: QPainter, xyz: np.ndarray, dashed) -> None:
         from .plots import _draw_segments, _segments
@@ -336,7 +348,8 @@ class Trajectory3DPanel(QWidget):
             self.timer.start(self._interval())
 
     def _tick(self) -> None:
-        self.view.set_frame(self.view.frame + 1)       # wraps (loops)
+        n = len(self.view.xyz)                         # closed loop: frame L-1 is frame 0, so wrap to 1
+        self.view.set_frame(self.view.frame + 1 if self.view.frame + 1 < n else min(1, n - 1))
 
     def _sync_slider(self, k: int) -> None:
         if self.slider.value() != k:

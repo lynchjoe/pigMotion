@@ -5,3 +5,4 @@ __pycache__/
 *.session.json
 angular_videos/
 docs/screenshots/
+.claude/

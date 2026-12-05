@@ -83,9 +83,25 @@ def test_width_page_measures_and_advances(win, tmp_path):
     assert win.goto(Stage.WIDTH)                                               # optional step, reachable
     wp = win.pages[Stage.WIDTH]
     assert wp.cur == 0 and "frame %d" % DEMO_STARTS[0] in wp.canvas.caption
+    # two real clicks on the canvas: left edge, right edge (the second one is a drag-release of point 2)
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+    settle(win, wp.canvas)
+    c = wp.canvas
+    q1 = c.to_widget(QPointF(600.0, 500.0)).toPoint()
+    q2 = c.to_widget(QPointF(660.0, 520.0)).toPoint()
+    want = abs(round(c.to_image(QPointF(q2)).x(), 2) - round(c.to_image(QPointF(q1)).x(), 2))
+    for q in (q1, q2):
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, q)
+    assert s.videos[0].width_px == pytest.approx(want, abs=0.011) and 55 < want < 65
+    assert wp.cur == 1                                                         # auto-advance to the next
+    assert wp.table.item(0, 1).text() == f"{s.videos[0].width_px:.1f}"
+    wp.load(0)
+    QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(c.width() // 2, (c.height() + c.STRIP) // 2))
+    assert s.videos[0].width_px == pytest.approx(want, abs=0.011)                # a third click never resets
     wp.set_points((600.0, 500.0), (642.0, 520.0))
-    assert s.videos[0].width_px == 42.0 and wp.cur == 1                        # auto-advance to the next
-    assert wp.table.item(0, 1).text() == "42.0"
+    assert s.videos[0].width_px == 42.0 and wp.table.item(0, 1).text() == "42.0"
+    wp.load(1)
     msgs = []
     win.ctrl.message.connect(msgs.append)
     from PySide6.QtCore import QPointF

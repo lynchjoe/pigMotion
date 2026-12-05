@@ -71,6 +71,7 @@ def write_metadata_json(session: Session, result: FusionResult, path: str | Path
                    "lambda_per_frame": result.smoothing * result.fps ** 4, "slice_mm": session.slice_mm,
                    "sigma_px": result.sigma_px, "sigma_measured": result.sigma_measured,
                    "half_extent_px": [float(h) for h in result.half_extent_px],
+                   "pull_iterations": result.pull_iterations,
                    "mu": [float(m) for m in result.mu],
                    "feature_width_measured": bool(session.measured_widths()),
                    "description": _FUSION_DOC.strip()},

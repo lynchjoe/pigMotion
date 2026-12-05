@@ -410,9 +410,9 @@ def test_orientation_badge_scale_clicks_and_export(win, tmp_path):
     mmpp = 15.0 / math.dist(e1, e2)
     sc = win.ctrl.session.scale
     assert sc.mm == pytest.approx(15.0) and sc.mm_per_px == pytest.approx(mmpp, rel=1e-4)
-    # results: table == CSV == hand values. No smoothing and a huge slice thickness put mu at its floor
-    # (MU_RANGE[0]): with 0/20/40 deg views that biases the least-squares point by ~1e-3 relative.
-    win.ctrl.session.smoothing, win.ctrl.session.slice_mm = 0.0, 1e5
+    # results: table == CSV == the session fit, and the same fit with mu = 0 (explicit: plain least squares;
+    # the default mu would pull x/y toward each plane) == hand values, all at the original 2e-4
+    win.ctrl.session.smoothing = 0.0
     assert win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     out = rp.export_to(str(tmp_path / "o.csv"))
@@ -420,11 +420,16 @@ def test_orientation_badge_scale_clicks_and_export(win, tmp_path):
     L = win.ctrl.session.common_length()
     assert len(rows) == L
     model = rp.table.model() if hasattr(rp, "table") else None
-    for k in (0, 1, 100, 150, L - 1):
+    assert [float(rows[L - 1][c]) for c in ("x_px", "y_px", "z_px", "x_mm")] == [0, 0, 0, 0]   # closed loop
+    from pigmotion.fusion import fuse_session
+    fit, ls = fuse_session(win.ctrl.session), fuse_session(win.ctrl.session, mu=0.0)
+    for k in (0, 1, 100, 150, L - 2):                         # no smoothing: only the pinned last frame moves
         want = np.array([-(k / 100), -(-k / 50), k / 25])   # x_sign = -1 flips x and y
         got = np.array([float(rows[k][c]) for c in ("x_px", "y_px", "z_px")])
-        np.testing.assert_allclose(got, want, atol=0.02)
-        np.testing.assert_allclose([float(rows[k][c]) for c in ("x_mm", "y_mm", "z_mm")], want * mmpp, atol=0.02 * mmpp)
+        np.testing.assert_allclose(got, fit.xyz_px[k], atol=2e-4)
+        np.testing.assert_allclose([float(rows[k][c]) for c in ("x_mm", "y_mm", "z_mm")], fit.xyz_mm[k], atol=2e-4)
+        np.testing.assert_allclose(ls.xyz_px[k], want, atol=2e-4)
+        np.testing.assert_allclose(ls.xyz_mm[k], want * mmpp, atol=2e-4)
         if model is not None:
             vals = [model.value(k, c) for c in range(9)]
             np.testing.assert_allclose(vals, [float(rows[k][c]) for c in rows[k]], atol=2e-4)

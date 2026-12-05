@@ -234,12 +234,24 @@ def test_fuse_with_changing_views_and_a_bridged_frame():
     assert (r.xyz_px[0] == 0).all() and np.isfinite(r.xyz_px).all()
     np.testing.assert_allclose(r.xyz_px[1], [2, 0, 1], atol=1e-12)
     np.testing.assert_allclose(r.xyz_px[3], [4, 0, 5], atol=1e-12)     # 180 deg, u < 0 -> +x
-    np.testing.assert_allclose(r.xyz_px[4], [6, 0, 5], atol=1e-12)
-    # QA: data-term residuals where each video sees the feature (k >= 1)
-    np.testing.assert_allclose(r.depth_residual_px[:, 4], [2, -2])
+    assert (r.xyz_px[4] == 0).all()                                     # last frame = frame 0 (closed loop)
+    # QA: data-term residuals where each video sees the feature (k >= 1); at the seam they carry the mismatch
+    np.testing.assert_allclose(r.depth_residual_px[:, 4], [-3, -7])
+    np.testing.assert_allclose(r.closure_gap_px, [6, 0, 5], atol=1e-12)  # where the open fit ends
     assert np.isnan(r.depth_residual_px[0, 2:4]).all() and np.isnan(r.lateral_residual_px[:, 0]).all()
-    rs = fuse(tr, [0.0, 180.0])                     # default smoothing bridges k = 2 between its neighbours
-    assert 2 < rs.xyz_px[2, 0] < 4 and np.isfinite(rs.xyz_px).all()
+    rs = fuse(tr, [0.0, 180.0], smoothing=1e-7)     # light smoothing bridges k = 2 between its neighbours
+    assert 2 < rs.xyz_px[2, 0] < 5 and np.isfinite(rs.xyz_px).all()
+    # DEFAULT smoothing needs a real breath length (this 5-frame loop is 0.13 s, flattened to ~0): 61 frames,
+    # both views blind for frames 10..19 (on the rising slope; at the turnaround the default smoothing of a 2 s
+    # breath already flattens seen frames by ~0.4 px), exact picks -> the bridge follows the true path
+    L = 61
+    ph = 2 * np.pi * np.arange(L) / (L - 1)
+    x, z = 8 * (1 - np.cos(ph)) / 2, 20 * (1 - np.cos(ph)) / 2
+    seen = [None if 10 <= k <= 19 else (x[k], z[k]) for k in range(L)]
+    r = fuse(_tr({0: seen, 1: [None if s is None else (-s[0], s[1]) for s in seen]}), [0.0, 180.0])
+    assert r.bridged_frames() == list(range(10, 20)) and r.smoothing == 1e-3
+    np.testing.assert_allclose(r.xyz_px[10:20, 0], x[10:20], atol=0.15)     # measured 0.07
+    np.testing.assert_allclose(r.xyz_px[10:20, 2], z[10:20], atol=0.3)      # measured 0.19
 
 
 def _hidden_session():
@@ -285,7 +297,7 @@ def test_export_hidden_metadata_and_n_views(tmp_path):
     d = json.loads(j.read_text())
     assert d["videos"][0]["hidden"] == [4, 5, 6, 7, 8] and d["videos"][1]["hidden"] == [1, 2, 3]
     assert d["videos"][0]["required_indices"] == [0, 1, 2, 3, 4, 8] and d["videos"][0]["position_frames"] == 4
-    assert d["fusion"]["method"] == "smoothed-fit" and "lam = smoothing * fps^4" in d["fusion"]["description"]
+    assert d["fusion"]["method"] == "smoothed-fit-dead-zone" and "lam = smoothing * fps^4" in d["fusion"]["description"]
     assert d["session"]["videos"][0]["hidden"] == [4, 5, 6, 7, 8]
     s2 = Session.from_dict(d["session"])
     np.testing.assert_allclose(fuse_session(s2).xyz_px, fuse_session(s).xyz_px)

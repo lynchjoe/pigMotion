@@ -61,27 +61,36 @@ def test_two_views_at_plus_minus_theta_recover_full_amplitude():
 
 
 def _single_view_stretch(mu, smoothing=1e-5):
-    """0 deg sees x all along; 90 deg sees y only up to K. Truth y keeps rising after K."""
+    """0 deg sees x all along; 90 deg sees y only up to K. Truth y keeps rising at 0.33 px/frame, so its smooth
+    continuation leaves 0 deg's dead zone (|y| <= h = 14.6 px) a few frames after K. Open fit: the closed loop
+    would bring y back to 0 at the end by itself and hide the pull."""
     L, K = 80, 40
     k = np.arange(L)
-    xyz = np.column_stack([10 * np.sin(np.pi * k / (L - 1)), 0.3 * k, np.zeros(L)])
+    xyz = np.column_stack([10 * np.sin(np.pi * k / (L - 1)), 0.33 * k, np.zeros(L)])
     vis = np.ones((2, L), bool)
     vis[1, K + 1:] = False
-    r = fuse(project(xyz, [0.0, 90.0], visible=vis), [0.0, 90.0], smoothing=smoothing, mu=[mu, mu])
+    r = fuse(project(xyz, [0.0, 90.0], visible=vis), [0.0, 90.0], smoothing=smoothing, mu=[mu, mu], closed=False)
     return r, xyz, K
 
 
-def test_single_view_stretch_follows_axis_and_decays_smoothly():
-    r, xyz, K = _single_view_stretch(0.05)
-    np.testing.assert_allclose(r.xyz_px[K + 4:, 0], xyz[K + 4:, 0], atol=0.3)   # one view: its clicks
-    np.testing.assert_allclose(r.xyz_px[:K, 0], xyz[:K, 0] / 1.05, atol=0.3)   # two views: each one's mu term
-    y = r.xyz_px[:, 1]
-    jump = _single_view_stretch(0.05, smoothing=0.0)[0].xyz_px[:, 1]
-    assert abs(jump[K + 1] - jump[K]) > 0.9 * xyz[K, 1]                      # without smoothing: a jump to the plane
-    assert np.abs(np.diff(y))[K - 3:K + 3].max() < 0.15 * xyz[K, 1]          # with it: continuous
-    assert y[-1] < y[K]                                                       # decays toward the 0-deg plane
-    r_strong, _, _ = _single_view_stretch(0.5)
-    assert abs(r_strong.xyz_px[-1, 1]) < abs(y[-1])                           # larger mu: stronger pull
+def test_single_view_stretch_is_pulled_back_to_the_dead_zone_edge():
+    from pigmotion.fusion import DEFAULT_H_PX as h
+    free, xyz, K = _single_view_stretch(0.0)
+    assert free.xyz_px[-1, 1] > 25                                            # no pull: leaves the zone
+    ends, excess = [], []
+    for mu in (0.05, 0.5, 5.0):
+        r, _, _ = _single_view_stretch(mu)
+        y = r.xyz_px[:, 1]
+        np.testing.assert_allclose(r.xyz_px[:, 0], xyz[:, 0], atol=0.01)     # along 0 deg's axis: its clicks
+        np.testing.assert_allclose(y[:K - 3], xyz[:K - 3, 1], atol=0.1)      # both views: inside the zone, no pull
+        assert 0.95 * h < y[-1] < h + 0.1                                    # pulled back to about h, not to 0
+        assert np.abs(np.diff(y))[K - 3:K + 3].max() < 0.35                 # continuous through the transition
+        ends.append(abs(y[-1] - h))
+        excess.append(y[K + 1:].max() - h)
+    assert ends[0] > ends[1] > ends[2] and excess[0] > excess[1]              # larger mu: held closer to h
+    # lambda = 0: an inactive single-view frame keeps the minimum-norm (in-plane) point
+    r, _, _ = _single_view_stretch(0.5, smoothing=0.0)
+    np.testing.assert_allclose(r.xyz_px[K + 1:, 1], 0, atol=1e-9)
 
 
 def test_gap_with_no_views_is_bridged_and_continues_entry_velocity():
@@ -108,10 +117,15 @@ def test_lambda_to_zero_is_per_frame_least_squares():
     A = np.stack([np.cos(t), np.sin(t)], axis=-1)
     u = tr[:, :, 0] - tr[:, :1, 0]
     want = np.array([np.linalg.lstsq(A, u[:, k], rcond=None)[0] for k in range(90)])
+    zw = (tr[:, :, 1] - tr[:, :1, 1]).mean(axis=0)
     for s4 in (0.0, 1e-14):
-        r = fuse(tr, ang, smoothing=s4, mu=0.0)
+        r = fuse(tr, ang, smoothing=s4, mu=0.0, closed=False)
         np.testing.assert_allclose(r.xyz_px[:, :2], want, atol=1e-6)
-        np.testing.assert_allclose(r.xyz_px[:, 2], (tr[:, :, 1] - tr[:, :1, 1]).mean(axis=0), atol=1e-6)
+        np.testing.assert_allclose(r.xyz_px[:, 2], zw, atol=1e-6)
+        r = fuse(tr, ang, smoothing=s4, mu=0.0)          # closed: the same except the pinned last frame
+        np.testing.assert_allclose(r.xyz_px[:-1, :2], want[:-1], atol=1e-5)
+        np.testing.assert_allclose(r.xyz_px[:-1, 2], zw[:-1], atol=1e-5)
+        assert (r.xyz_px[-1] == 0).all()
 
 
 def test_larger_lambda_reduces_noise():
@@ -155,7 +169,9 @@ def test_sigma_measured_from_residuals():
     tr = project(xyz, ang, noise=2.0, seed=5)
     tr[:, 0] = (500, 400)
     r = fuse(tr, ang)
-    assert r.sigma_measured and 0.8 < r.sigma_px < 3.0
+    # true sigma 2 px; the residual RMS keeps (1 - dof/N) of it: over seeds 0..19 the estimate spans
+    # 1.76-2.13 px (seed 5: 1.86)
+    assert r.sigma_measured and 1.7 < r.sigma_px < 2.2
     assert not fuse(tr, ang, sigma_px=3.0).sigma_measured
     assert not fuse(tr[:, :5], ang).sigma_measured                           # too few residuals: default
 

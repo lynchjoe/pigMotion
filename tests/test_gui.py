@@ -83,9 +83,14 @@ def test_full_walkthrough_exports_csv(win, tmp_path):
     for k in req:                                    # knots: up to click rounding and the mu-floor bias
         np.testing.assert_allclose(data[k][:3], truth(k), atol=0.15)
         np.testing.assert_allclose(data[k][3:6], truth(k) * 100 / 560, atol=0.15 * 100 / 560)
-    # between knots the track is linear in k: k=20 is the mean of the k=0 and k=40 positions
-    np.testing.assert_allclose(data[20][:3], (data[0][:3] + data[40][:3]) / 2, atol=1e-4)
-    np.testing.assert_allclose(data[60][:3], (data[40][:3] + data[80][:3]) / 2, atol=1e-4)
+    # between knots the clicks are interpolated linearly, so a midpoint is the chord, not the curve: against the
+    # synthetic truth it may be off by at most the chord error (stride^2 / 8) * max|truth''| per axis, plus the
+    # knot tolerance above
+    kk = np.arange(L)
+    curv = np.abs(np.diff(np.array([truth(k) for k in kk]), 2, axis=0)).max(axis=0)   # max |truth''| per frame^2
+    for k in (20, 60):
+        np.testing.assert_array_less(np.abs(data[k][:3] - truth(k)), 40 ** 2 / 8 * curv + 0.15)
+        np.testing.assert_allclose(data[k][:3], (data[k - 20][:3] + data[k + 20][:3]) / 2, atol=1e-4)  # chord
     meta = json.loads(out[1].read_text())
     assert meta["common_length"] == L
     # autosave holds everything, including the stage

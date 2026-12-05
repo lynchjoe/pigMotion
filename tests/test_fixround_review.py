@@ -204,13 +204,23 @@ def test_C8_depth_rms_dash_for_one_view_number_for_two(win, tmp_path):
         s.set_click(0, k, 600.0, 400.0 + k / 126)
     win.ctrl.commit("clicks")
     wait_until(lambda: cp.result is not None and int(cp.result.used.sum()) == 1, 5, "live fusion")
-    assert cp.table_values()[0][2] == "0.00"         # one view, linear depth: the smooth fit matches it
+    # one view: a number, not "—"; the depth ends 2 px off frame 0, which the closed loop pins back to 0,
+    # so the residual is that closure mismatch spread over the frames near the seam
+    from pigmotion.fusion import fuse_session
+    ref = fuse_session(s, include_incomplete=True)
+    assert cp.table_values()[0][2] == f"{ref.depth_rms_px[0]:.2f}"
+    opened = fuse_session(s, include_incomplete=True, closed=False)
+    assert opened.depth_rms_px[0] < 0.01 < ref.depth_rms_px[0]      # all of it is the seam: open fit is exact
     for k in req:                                    # video 1 complete, depth constant -> deviations ±w/2
         s.set_click(1, k, 610.0, 400.0)
     win.ctrl.commit("clicks")
     wait_until(lambda: int(cp.result.used.sum()) == 2, 5, "live fusion")
     assert cp.table_values()[0][2] not in ("—", "")
-    assert float(cp.table_values()[0][2]) == pytest.approx(float(cp.table_values()[1][2]), abs=0.011)
+    # the symmetric ±w/2 split (equal in the open fit) plus video 0's own seam mismatch in the closed fit
+    ref = fuse_session(s, include_incomplete=True)
+    assert [cp.table_values()[i][2] for i in (0, 1)] == [f"{ref.depth_rms_px[i]:.2f}" for i in (0, 1)]
+    opened = fuse_session(s, include_incomplete=True, closed=False)
+    assert opened.depth_rms_px[0] == pytest.approx(opened.depth_rms_px[1], abs=0.011)
 
 
 # -- B8: the one malformed shape the explicit validators do not cover ----------------------------
