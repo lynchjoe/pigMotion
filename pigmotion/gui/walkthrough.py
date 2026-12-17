@@ -131,3 +131,61 @@ def export_csv(win, path: str | Path):
     page = win.pages[Stage.EXPORT]
     win.goto(Stage.EXPORT)
     return page.export_to(str(path))
+
+
+# -- surface workflow ---------------------------------------------------------------------------------
+DEMO_ORIGIN = (722.0, 600.0)                 # px: sector centre column, ~48 mm below the skin
+DEMO_SCALE = ((1427.0, 147.0), (1427.0, 707.0), 10.0, "cm")   # the example videos' 0 and 10 cm ticks
+DEMO_APERTURE_MM = 100.0
+
+
+def detect_skin(win, all_videos: bool = True, timeout: float = 240.0) -> None:
+    """Run the Segment page's detection job (current video or all) and wait for it."""
+    page = win.pages[Stage.SEGMENT]
+    page.detect(all_videos=all_videos)
+    wait_until(lambda: not page.busy, timeout, "skin detection")
+
+
+def edit_skin_line(win, i: int, k: int, dy: float = 12.0) -> list[tuple[float, float]]:
+    """Hand edit: move the middle handle of video i's line at slice k by dy px (pins the frame, re-tracks
+    the frames it seeds) and wait for the re-track. Returns the stored line."""
+    page = win.pages[Stage.SEGMENT]
+    page.load(i)
+    page.go(k)
+    pts = win.ctrl.session.get_profile(i, k)
+    j = len(pts) // 2
+    pts[j] = (pts[j][0], pts[j][1] + dy)
+    page.apply_edit(pts)
+    wait_until(lambda: not page.busy, 120.0, "re-tracking")
+    return win.ctrl.session.get_profile(i, k)
+
+
+def setup_surface(win, origin=DEMO_ORIGIN, scale=DEMO_SCALE, x_positive: str = "right",
+                  aperture_mm: float | None = DEMO_APERTURE_MM) -> None:
+    """Origin, +x, scale and the aperture through their pages."""
+    win.goto(Stage.ORIGIN)
+    win.pages[Stage.ORIGIN].set_origin(*origin)
+    win.goto(Stage.ORIENT)
+    win.pages[Stage.ORIENT].set_side(x_positive)
+    win.goto(Stage.SCALE)
+    win.pages[Stage.SCALE].set_points(*scale)
+    win.goto(Stage.VOLUME)
+    win.pages[Stage.VOLUME].set_volume(aperture_mm=aperture_mm)
+    wait_built(win)
+
+
+def wait_built(win, timeout: float = 120.0) -> None:
+    page = win.pages[Stage.VOLUME]
+    wait_until(lambda: not page.building, timeout, "surface build")
+    pump(20)
+
+
+def export_surface(win, path: str | Path, tensors: str | None = None, every: int | None = None):
+    """(npz, json, [tensor files]) written by the Volume page, or None if the export is blocked."""
+    page = win.pages[Stage.VOLUME]
+    win.goto(Stage.VOLUME)
+    wait_built(win)
+    if not page.export_to(str(path), tensors=tensors, every=every):
+        return None
+    wait_until(lambda: not page.exporting, 300.0, "surface export")
+    return page.last_export

@@ -38,6 +38,9 @@ class Page(QWidget):
     def on_reset(self) -> None:
         pass
 
+    def shutdown(self) -> None:
+        """Window closing: stop worker threads (before the videos are closed)."""
+
     def _on_theme(self) -> None:
         if self.isVisible():
             self.refresh("theme")

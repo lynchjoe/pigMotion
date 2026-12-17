@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QScrollBar, QSizePolicy, QToolTip, QWidget
 
 from . import theme
 
-__all__ = ["ScrubTimeline", "TrackStack", "StackRow", "FrameTrack", "nice_step"]
+__all__ = ["ScrubTimeline", "TrackStack", "StackRow", "FrameTrack", "SkinTrack", "nice_step"]
 
 
 def nice_step(span: float, target: int) -> float:
@@ -555,4 +555,133 @@ class FrameTrack(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(t["text"]))
             p.drawPolygon(QPolygonF([QPointF(x - 4, 0), QPointF(x + 4, 0), QPointF(x, 5)]))
+        p.end()
+
+
+class SkinTrack(QWidget):
+    """One video's slice frames 0..L-1 on the Segment page: frames with a skin line as a band, hand-edited
+    (pinned) frames as full-height ticks with a diamond cap, frames still without a line as a warning stripe
+    along the bottom, frames where tracking was lost (the line repeats the previous frame's) as dots above
+    the band, no data (file ended) hatched grey. Click or drag to go to a frame."""
+    frameClicked = Signal(int)
+    H = 30
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.H)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.L = 0
+        self.n = 0                       # data_length: k >= n is no data
+        self.lined: set[int] = set()
+        self.pinned: set[int] = set()
+        self.lost: set[int] = set()
+        self.current: int | None = None
+        theme.manager().changed.connect(self.update)
+
+    def set_data(self, L: int, n: int, lined, pinned, current: int | None, lost=()) -> None:
+        self.L, self.n, self.lined, self.pinned, self.current = int(L), int(n), set(lined), set(pinned), current
+        self.lost = set(lost)
+        self.update()
+
+    def _band(self) -> QRectF:
+        return QRectF(1, 5, self.width() - 2, self.H - 10)
+
+    def x_of(self, k: float) -> float:
+        b = self._band()
+        return b.left() + (k + 0.5) / max(self.L, 1) * b.width()
+
+    def k_at(self, x: float) -> int | None:
+        if not self.L:
+            return None
+        b = self._band()
+        return min(max(int((x - b.left()) / max(b.width(), 1) * self.L), 0), self.L - 1)
+
+    def describe(self, k: int) -> str:
+        if k >= self.n:
+            what = "no data (this video's file has ended)"
+        elif k in self.pinned:
+            what = "hand-edited (pinned)"
+        elif k in self.lost:
+            what = "tracking lost (repeats the previous frame's line)"
+        elif k in self.lined:
+            what = "auto-detected"
+        else:
+            what = "no skin line yet"
+        return f"slice {k + 1}: {what}"
+
+    def mousePressEvent(self, e) -> None:
+        k = self.k_at(e.position().x())
+        if e.button() == Qt.LeftButton and k is not None:
+            self.frameClicked.emit(k)
+
+    def mouseMoveEvent(self, e) -> None:
+        k = self.k_at(e.position().x())
+        if k is None:
+            return
+        if e.buttons() & Qt.LeftButton:
+            self.frameClicked.emit(k)
+        QToolTip.showText(e.globalPosition().toPoint(), self.describe(k), self)
+
+    def paintEvent(self, e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = theme.tokens()
+        b = self._band()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(t["track_bg"]))
+        p.drawRoundedRect(b, 4, 4)
+        L = self.L
+        if not L:
+            p.end()
+            return
+        fw = b.width() / L
+        acc = QColor(t["accent"])
+        fill = QColor(acc)
+        fill.setAlpha(80)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(b, 4, 4)
+        p.setClipPath(clip)
+
+        def runs(test):
+            a = None
+            for k in range(self.n + 1):
+                on = k < self.n and test(k)
+                if on and a is None:
+                    a = k
+                elif not on and a is not None:
+                    yield a, k
+                    a = None
+        for a, z in runs(lambda k: k in self.lined):
+            p.fillRect(QRectF(b.left() + a * fw, b.top() + b.height() * 0.3, (z - a) * fw + 0.6, b.height() * 0.4), fill)
+        for a, z in runs(lambda k: k not in self.lined):
+            p.fillRect(QRectF(b.left() + a * fw, b.bottom() - 3, (z - a) * fw + 0.6, 3), QColor(t["warning"]))
+        if self.n < L:                               # greyed, hatched: nothing to segment
+            r = QRectF(b.left() + self.n * fw, b.top(), (L - self.n) * fw, b.height())
+            p.fillRect(r, QColor(t["border_strong"]))
+            p.fillRect(r, QBrush(QColor(t["surface"]), Qt.BDiagPattern))
+        p.restore()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(t["danger"]))
+        for k in self.lost:
+            if k < L:
+                p.drawEllipse(QPointF(self.x_of(k), b.top() + 2.5), 2.0, 2.0)
+        lw = max(1.5, min(3.0, fw * 0.8))
+        for k in self.pinned:
+            if k < L:
+                x = self.x_of(k)
+                p.setPen(QPen(acc, lw))
+                p.drawLine(QPointF(x, b.top() + 3), QPointF(x, b.bottom() - 1))
+                p.setPen(Qt.NoPen)
+                p.setBrush(acc)
+                p.drawPolygon(QPolygonF([QPointF(x, b.top() - 3.5), QPointF(x + 3.5, b.top()),
+                                         QPointF(x, b.top() + 3.5), QPointF(x - 3.5, b.top())]))
+        if self.current is not None and 0 <= self.current < L:
+            x = self.x_of(self.current)
+            p.setPen(QPen(QColor(t["text"]), 1.5))
+            p.drawLine(QPointF(x, 0), QPointF(x, self.H))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(t["text"]))
+            p.drawPolygon(QPolygonF([QPointF(x - 4, self.H), QPointF(x + 4, self.H), QPointF(x, self.H - 5)]))
         p.end()

@@ -9,10 +9,18 @@ both kinds alike:
 - Changing the stride clears nothing: off-stride labels are real measurements and are kept.
 Mutators return the number of labels they removed; the GUI can call
 clicks_cleared_by_start / clicks_cleared_by_length first to confirm with the user.
+
+Workflow "surface" (skin surface -> sound-speed volume, surface.py) keeps a skin line per frame instead:
+VideoEntry.profiles[k] = control points (px, py), strictly increasing x; the line is their linear
+interpolation and exists only for x in [x_first, x_last]. Hand-edited frames are in VideoEntry.pinned.
+Profiles follow the invalidation rules above; the "removed" counts and dry runs include pinned profiles
+(user work) but not auto-detected ones (re-trackable). Session.origin = (ox, oy) px, shared by all videos:
+ox = image column of the rotation axis, oy = depth row of the volume origin.
 """
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import json
 import math
 import os
@@ -27,9 +35,15 @@ __all__ = [
     "SCHEMA_VERSION", "Stage", "VideoEntry", "ScaleCalibration", "Session",
     "parse_leading_number", "sort_video_paths", "atomic_write_text", "HIDDEN", "UNKNOWN", "NO_DATA",
     "interp_periodic", "DEFAULT_SMOOTHING_S4", "DEFAULT_SLICE_MM", "DEFAULT_FEATURE_WIDTH_MM", "NOMINAL_MM_PER_PX",
+    "VolumeSettings", "SkinSettings", "WORKFLOWS",
 ]
 
-SCHEMA_VERSION = 2   # 2: per-video "hidden" marks (version 1 files load with none)
+# 2: per-video "hidden" marks. 3: workflow, skin profiles/pins, origin, volume and skin settings.
+# Older files load with the defaults (workflow "motion"). A motion session is still written as
+# MOTION_VERSION (its extra keys are ignored by a version-2 reader), so older builds keep opening it.
+SCHEMA_VERSION = 3
+MOTION_VERSION = 2
+WORKFLOWS = ("motion", "surface")
 # Resolved per-frame states besides a position (x, y); HIDDEN is also the mark value of a hidden label.
 HIDDEN = "hidden"
 UNKNOWN = "unknown"     # unlabelled and not fillable from its neighbours
@@ -44,7 +58,8 @@ _LEADING_NUM = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
 
 
 class Stage(str, Enum):
-    """Workflow stages in order; stored for resuming, not enforced by the core."""
+    """Workflow stages; stored for resuming, not enforced by the core. Which stages a workflow shows, and
+    in what order, is the GUI's call: SEGMENT / ORIGIN / VOLUME belong to the "surface" workflow."""
     IMPORT = "import"   # load videos, assign angles
     START = "start"     # pick first inhalation frame per video
     END = "end"         # pick last exhalation frame per video, or skip
@@ -53,6 +68,9 @@ class Stage(str, Enum):
     SCALE = "scale"     # scale-bar calibration
     WIDTH = "width"     # feature width on frame 0 of each video (optional)
     EXPORT = "export"
+    SEGMENT = "segment"  # skin line on every slice frame (detect, hand-edit)
+    ORIGIN = "origin"    # volume origin on the central depth axis
+    VOLUME = "volume"    # sound speeds, extent, ray check, export
 
 
 def parse_leading_number(path: str | Path) -> float | None:
@@ -125,6 +143,8 @@ class VideoEntry:
     clicks: dict[int, tuple[float, float]] = field(default_factory=dict)  # k -> (px, py) full-res pixels
     hidden: set[int] = field(default_factory=set)   # k marked "feature not visible"; disjoint from clicks, never 0
     width: tuple[tuple[float, float], tuple[float, float]] | None = None   # feature edges on slice 0 (px)
+    profiles: dict[int, list[tuple[float, float]]] = field(default_factory=dict)  # k -> skin-line control points
+    pinned: set[int] = field(default_factory=set)   # hand-edited k (subset of profiles): never re-detected
 
     @property
     def width_px(self) -> float | None:
@@ -160,8 +180,76 @@ class ScaleCalibration:
 
 
 @dataclass
+class VolumeSettings:
+    """Sound-speed volume (surface.py): a box of voxels around the origin, +z deeper."""
+    c_above_m_s: float = 1480.0         # z < skin (water standoff)
+    c_below_m_s: float = 1540.0         # z >= skin (tissue)
+    voxel_mm: float = 1.0
+    half_width_mm: float | None = None  # lateral half-width; None = measured skin radius
+    depth_mm: float = 142.0             # extent above the origin (toward the transducer) = array radius of curvature
+    below_mm: float = 0.0               # extent past the origin
+    aperture_mm: float | None = None    # array aperture diameter for the ray check; None = no check
+
+    def validate(self) -> None:
+        """ValueError unless every field is usable."""
+        for name in ("c_above_m_s", "c_below_m_s", "voxel_mm", "depth_mm"):
+            x = getattr(self, name)
+            if not _is_num(x) or x <= 0:
+                raise ValueError(f"{name} must be a positive number, got {x!r}")
+        if not _is_num(self.below_mm) or self.below_mm < 0:
+            raise ValueError(f"below_mm must be >= 0, got {self.below_mm!r}")
+        if self.half_width_mm is not None and (not _is_num(self.half_width_mm) or self.half_width_mm <= 0):
+            raise ValueError(f"half_width_mm must be positive or None, got {self.half_width_mm!r}")
+        if self.aperture_mm is not None and (not _is_num(self.aperture_mm)
+                                             or not 0 < self.aperture_mm < 2 * self.depth_mm):
+            raise ValueError(f"aperture_mm must be None or in (0, 2 * depth_mm), got {self.aperture_mm!r}")
+
+
+@dataclass
+class SkinSettings:
+    """Skin-line detector parameters (skin.py); persisted so re-tracking is reproducible. Pixels are full-res."""
+    band_px: float = 40.0        # tracking: search within +-band_px of the previous frame's line
+    smooth_px: float = 24.0      # lateral smoothing window of the detected line (0 = none)
+    min_contrast: float = 12.0   # grey levels (0-255) the tissue must exceed the standoff by
+    col_step_px: int = 6         # column step of the detection grid
+    thickness_px: float = 36.0   # bright structures thinner than this (text, probe-face arc) are ignored
+    max_slope: float = 1.0       # |dy/dx| limit of the line; the sector's side edges are steeper
+    tol_px: float = 1.0          # control points are simplified to within this of the detected line
+
+    def validate(self) -> None:
+        for name in ("band_px", "min_contrast", "col_step_px", "thickness_px", "max_slope", "tol_px"):
+            x = getattr(self, name)
+            if not _is_num(x) or x <= 0:
+                raise ValueError(f"{name} must be a positive number, got {x!r}")
+        if not _is_num(self.smooth_px) or self.smooth_px < 0:
+            raise ValueError(f"smooth_px must be >= 0, got {self.smooth_px!r}")
+        if int(self.col_step_px) != self.col_step_px:
+            raise ValueError(f"col_step_px must be an integer, got {self.col_step_px!r}")
+
+
+def _is_num(x) -> bool:
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+
+def _check_profile(points) -> list[tuple[float, float]]:
+    """Sorted, validated skin-line control points: >= 2, finite, distinct x."""
+    try:
+        pts = sorted((float(x), float(y)) for x, y in points)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"profile points must be (x, y) pairs: {e}") from e
+    if len(pts) < 2:
+        raise ValueError("a skin line needs at least 2 points")
+    if not all(math.isfinite(c) for q in pts for c in q):
+        raise ValueError("skin-line points must be finite")
+    if any(b[0] <= a[0] for a, b in zip(pts, pts[1:])):
+        raise ValueError("skin-line points must have distinct x")
+    return pts
+
+
+@dataclass
 class Session:
     videos: list[VideoEntry] = field(default_factory=list)
+    workflow: str = "motion"            # "motion" (feature track -> 3D trajectory) | "surface" (skin -> volume)
     angle_mode: str = "fixed"           # "fixed" | "filename" | "custom" (informational)
     spacing_deg: float = 20.0
     use_end_frames: bool = False
@@ -172,6 +260,9 @@ class Session:
     stage: Stage = Stage.IMPORT
     smoothing: float = DEFAULT_SMOOTHING_S4   # lambda in s^4 (fusion.py)
     slice_mm: float = DEFAULT_SLICE_MM
+    origin: tuple[float, float] | None = None   # (ox, oy) px: rotation-axis column, origin depth row
+    volume: VolumeSettings = field(default_factory=VolumeSettings)
+    skin: SkinSettings = field(default_factory=SkinSettings)
 
     # -- construction / angles -------------------------------------------
     @classmethod
@@ -235,7 +326,7 @@ class Session:
         return [i for i, v in enumerate(self.videos) if v.path in new]
 
     def remove_video(self, i: int) -> int:
-        """Remove video i; the others keep their angles. Returns clicks removed (its own + beyond a shorter L)."""
+        """Remove video i; the others keep their angles. Returns labels removed (its own + beyond a shorter L)."""
         v = self.videos.pop(i)
         if self.scale.video_index is not None:
             if self.scale.video_index == i:
@@ -243,7 +334,7 @@ class Session:
             elif self.scale.video_index > i:
                 self.scale.video_index -= 1
         self._recheck_angle_mode()
-        return len(v.clicks) + len(v.hidden) + self._prune_beyond_length()
+        return len(v.clicks) + len(v.hidden) + len(v.pinned) + self._prune_beyond_length()
 
     def _recheck_angle_mode(self) -> None:
         """angle_mode is informational: downgrade to "custom" when the angles no longer follow it."""
@@ -297,9 +388,11 @@ class Session:
         if v.end is not None and v.end >= v.frame_count:
             v.end = None
         if v.start is not None and v.start >= v.frame_count:
-            n += len(v.clicks) + len(v.hidden)
+            n += len(v.clicks) + len(v.hidden) + len(v.pinned)
             v.clicks.clear()
             v.hidden.clear()
+            v.profiles.clear()
+            v.pinned.clear()
             v.width = None
             v.start = None
         return n + self._prune_beyond_length()
@@ -354,9 +447,11 @@ class Session:
                 v.end = None     # stale end (ends are off): drop it rather than block the start
         if frame == v.start:
             return 0
-        removed = len(v.clicks) + len(v.hidden)
+        removed = len(v.clicks) + len(v.hidden) + len(v.pinned)
         v.clicks.clear()
         v.hidden.clear()
+        v.profiles.clear()
+        v.pinned.clear()
         v.width = None                  # measured on slice 0, which just moved
         v.start = frame
         return removed + self._prune_beyond_length()
@@ -640,7 +735,70 @@ class Session:
             gone = {k for k in v.hidden if k >= end}
             v.hidden -= gone
             n += len(gone)
+            for k in [k for k in v.profiles if k >= end]:
+                del v.profiles[k]
+            gone = {k for k in v.pinned if k >= end}
+            v.pinned -= gone
+            n += len(gone)
         return n
+
+    # -- skin profiles (workflow "surface") ---------------------------------
+    def set_profile(self, i: int, k: int, points, pinned: bool = False) -> None:
+        """Skin line of slice k: >= 2 (px, py) points, stored sorted by x. pinned=True marks it hand-edited
+        (never re-detected); False unpins. IndexError past the video's data, ValueError for bad points."""
+        k = self._check_k(i, k)
+        v = self.videos[i]
+        v.profiles[k] = _check_profile(points)
+        (v.pinned.add if pinned else v.pinned.discard)(k)
+
+    def get_profile(self, i: int, k: int) -> list[tuple[float, float]] | None:
+        p = self.videos[i].profiles.get(int(k))
+        return None if p is None else list(p)
+
+    def remove_profile(self, i: int, k: int) -> bool:
+        v = self.videos[i]
+        v.pinned.discard(int(k))
+        return v.profiles.pop(int(k), None) is not None
+
+    def clear_profiles(self, i: int | None = None, keep_pinned: bool = False) -> int:
+        """Remove skin lines (of one video or all); returns how many. keep_pinned keeps hand-edited frames."""
+        n = 0
+        for v in (self.videos if i is None else [self.videos[i]]):
+            keep = v.pinned if keep_pinned else set()
+            n += len(v.profiles) - len(keep)
+            v.profiles = {k: p for k, p in v.profiles.items() if k in keep}
+            v.pinned = set(keep)
+        return n
+
+    def unsegmented(self, i: int) -> list[int]:
+        """k in [0, data_length(i)) without a skin line ([] while the length is undetermined)."""
+        n = self.data_length(i)
+        return [] if n is None else [k for k in range(n) if k not in self.videos[i].profiles]
+
+    def is_segmented(self, i: int) -> bool:
+        return bool(self.data_length(i)) and not self.unsegmented(i)
+
+    def segmented_videos(self) -> list[int]:
+        return [i for i in range(len(self.videos)) if self.is_segmented(i)]
+
+    def segment_progress(self) -> tuple[int, int]:
+        """(frames with a skin line, frames) summed over the videos' own data lengths."""
+        done = total = 0
+        for i in range(len(self.videos)):
+            n = self.data_length(i) or 0
+            total += n
+            done += n - len(self.unsegmented(i))
+        return done, total
+
+    def set_origin(self, p: tuple[float, float] | None) -> None:
+        """Volume origin (ox, oy) in px; None clears."""
+        if p is None:
+            self.origin = None
+            return
+        x, y = float(p[0]), float(p[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"origin ({x}, {y}) is not finite")
+        self.origin = (x, y)
 
     # -- feature width / out-of-plane extent --------------------------------
     def set_width(self, i: int, p1: tuple[float, float] | None, p2: tuple[float, float] | None) -> None:
@@ -677,7 +835,8 @@ class Session:
 
     # -- status ----------------------------------------------------------
     def problems(self) -> list[str]:
-        """Human-readable reasons the session is not ready to export (empty when ready)."""
+        """Human-readable reasons the session is not ready to export (empty when ready).
+        Workflow "surface": what blocks a volume (clicks, hidden marks and widths play no part)."""
         out = []
         if not self.videos:
             return ["no videos"]
@@ -686,6 +845,23 @@ class Session:
                 out.append(f"{v.name}: no start frame")
             if self.use_end_frames and v.end is None:
                 out.append(f"{v.name}: no end frame")
+        if self.workflow == "surface":
+            if self.common_length() is not None:
+                for i, v in enumerate(self.videos):
+                    m = len(self.unsegmented(i))
+                    if m:
+                        out.append(f"{v.name}: {m} frames without a skin line")
+            if self.origin is None:
+                out.append("origin not set")
+            if self.x_positive is None:
+                out.append("+x direction not labelled")
+            if self.scale.mm_per_px is None:
+                out.append("scale not set (the volume is in mm)")
+            try:
+                self.volume.validate()
+            except ValueError as e:
+                out.append(f"volume settings: {e}")
+            return out
         if self.common_length() is not None:
             for i, v in enumerate(self.videos):
                 m = len(self.missing_clicks(i))
@@ -715,6 +891,8 @@ class Session:
                 "clicks": {str(k): list(xy) for k, xy in sorted(v.clicks.items())},
                 "hidden": sorted(v.hidden),
                 "width": None if v.width is None else [list(q) for q in v.width],
+                "profiles": {str(k): [list(q) for q in pts] for k, pts in sorted(v.profiles.items())},
+                "pinned": sorted(v.pinned),
             }
             if base_dir is not None:
                 try:
@@ -724,7 +902,7 @@ class Session:
             vids.append(d)
         sc = self.scale
         return {
-            "version": SCHEMA_VERSION,
+            "version": SCHEMA_VERSION if self.workflow == "surface" else MOTION_VERSION,
             "videos": vids,
             "angle_mode": self.angle_mode,
             "spacing_deg": self.spacing_deg,
@@ -737,6 +915,10 @@ class Session:
             "stage": self.stage.value,
             "smoothing": self.smoothing,
             "slice_mm": self.slice_mm,
+            "workflow": self.workflow,
+            "origin": None if self.origin is None else list(self.origin),
+            "volume": dataclasses.asdict(self.volume),
+            "skin": dataclasses.asdict(self.skin),
         }
 
     @classmethod
@@ -813,6 +995,19 @@ class Session:
                 if not isinstance(wd, list) or len(wd) != 2:
                     raise ValueError(f"video {j}: 'width' must be [[x, y], [x, y]] or null")
                 v.width = (point(wd[0], f"video {j} width"), point(wd[1], f"video {j} width"))
+            profiles = vd.get("profiles") or {}    # absent before version 3
+            if not isinstance(profiles, dict):
+                raise ValueError(f"video {j}: 'profiles' must be an object")
+            for k, pts in profiles.items():
+                if not isinstance(pts, list) or int(k) < 0:
+                    raise ValueError(f"video {j}: profile {k} must be a list of [x, y] at a non-negative index")
+                v.profiles[int(k)] = _check_profile([point(q, f"video {j} profile {k}") for q in pts])
+            pinned = vd.get("pinned") or []
+            if not isinstance(pinned, list):
+                raise ValueError(f"video {j}: 'pinned' must be a list")
+            v.pinned = {opt_int(k, f"video {j} pinned index") for k in pinned}
+            if not v.pinned <= set(v.profiles):
+                raise ValueError(f"video {j}: pinned frames without a profile")
             vids.append(v)
         sd = d.get("scale") or {}
         if not isinstance(sd, dict):
@@ -839,6 +1034,19 @@ class Session:
         )
         if s.smoothing < 0 or s.slice_mm < 0:
             raise ValueError("smoothing and slice_mm must be >= 0")
+        s.workflow = d.get("workflow", "motion")
+        if s.workflow not in WORKFLOWS:
+            raise ValueError(f"unknown workflow {s.workflow!r}")
+        if d.get("origin") is not None:
+            s.origin = point(d["origin"], "origin")
+        for key, typ in (("volume", VolumeSettings), ("skin", SkinSettings)):
+            sub = d.get(key) or {}
+            if not isinstance(sub, dict):
+                raise ValueError(f"'{key}' must be an object")
+            known = {f.name for f in dataclasses.fields(typ)}
+            obj = typ(**{k: x for k, x in sub.items() if k in known})
+            obj.validate()
+            setattr(s, key, obj)
         for i, v in enumerate(s.videos):   # re-validate frames against known counts (drops what can't be valid)
             if v.frame_count is not None:
                 fps = v.fps

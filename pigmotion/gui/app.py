@@ -1,4 +1,4 @@
-"""Application setup and entry point (`python -m pigmotion [session.json] [--demo]`)."""
+"""Application setup and entry point (`python -m pigmotion [session.json] [--demo] [--new] [--surface]`)."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import theme
 
-__all__ = ["create_app", "main"]
+__all__ = ["create_app", "main", "parse_args", "launch"]
 
 
 ERRORS: list[str] = []   # unexpected exceptions seen by the hook (tests assert it stays empty)
@@ -45,20 +45,36 @@ def create_app(argv: list[str] | None = None, org: str = "pigmotion") -> QApplic
     return app
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pigmotion", description="Multi-angle ultrasound motion fusion GUI")
-    ap.add_argument("session", nargs="?", help="session .json to open")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="pigmotion", description="Multi-angle ultrasound GUI: feature motion "
+                                                               "fusion, and skin surface -> sound-speed volume")
+    ap.add_argument("session", nargs="?", help="session .json to open (its workflow comes with the file)")
     ap.add_argument("--demo", action="store_true", help="load ./angular_videos at 20° spacing")
     ap.add_argument("--new", action="store_true", help="start empty instead of reopening the last session")
-    args = ap.parse_args(argv)
+    ap.add_argument("--surface", action="store_true",
+                    help="with --new or --demo: the surface workflow (skin surface -> sound-speed volume); "
+                         "alone it means --new --surface")
+    return ap.parse_args(argv)
+
+
+def launch(win, args: argparse.Namespace) -> None:
+    """Open what the command line asked for in win."""
+    workflow = "surface" if args.surface else "motion"
+    if args.demo:
+        win.load_demo(Path.cwd() / "angular_videos", workflow=workflow)
+    elif args.session:
+        win.open_session(args.session)
+    elif args.surface:
+        win.new_session("surface")
+    elif not args.new:
+        win.restore_last_session()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     app = create_app()
     from .mainwindow import MainWindow
     win = MainWindow()
-    if args.demo:
-        win.load_demo(Path.cwd() / "angular_videos")
-    elif args.session:
-        win.open_session(args.session)
-    elif not args.new:
-        win.restore_last_session()
+    launch(win, args)
     win.show()
     return app.exec()

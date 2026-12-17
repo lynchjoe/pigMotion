@@ -178,6 +178,13 @@ class Stepper(QWidget):
     def sizeHint(self):
         return QSize(900, 52)
 
+    def set_titles(self, titles: list[str]) -> None:
+        """Another workflow's steps; set_state must follow."""
+        n = len(titles)
+        self.titles, self.current, self._hover = list(titles), 0, -1
+        self.reachable, self.done, self.reasons, self.anytime = [True] * n, [False] * n, [""] * n, [False] * n
+        self.update()
+
     def set_state(self, current: int, reachable: list[bool], done: list[bool], reasons: list[str],
                   anytime: list[bool] | None = None) -> None:
         self.current, self.reachable, self.done, self.reasons = current, reachable, done, reasons

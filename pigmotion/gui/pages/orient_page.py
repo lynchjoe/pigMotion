@@ -144,7 +144,7 @@ class OrientPage(Page):
         self.flip_lbl = label("", "small", wrap=True)
         lay.addWidget(self.flip_lbl)
         side.addWidget(c)
-        c, lay = card("Probe axes (top view)")
+        c, lay = card("Probe axes (seen from the transducer)")
         self.compass = Compass()
         lay.addWidget(self.compass, 1)
         lay.addWidget(label("Each line: where a video's image-right points in world x–y. Highlighted: reference.",
@@ -216,6 +216,7 @@ class OrientPage(Page):
         self.flip.setChecked(s.flip_y)
         self.flip.blockSignals(False)
         self.flip_lbl.setText(
-            "Default: angles increase counter-clockwise seen from above, axis (cos θ, sin θ). "
+            "Default: angles increase counter-clockwise seen from the transducer, looking into the tissue: axis "
+            "(cos θ, sin θ). "
             "Tick if the probe turned clockwise: (cos θ, −sin θ).")
         self.compass.set_data([v.angle_deg for v in s.videos], s.flip_y, ri)

@@ -297,7 +297,8 @@ class PathPlot(_Plot):
 
 
 class Compass(QWidget):
-    """World x-y plane seen from above: each video's lateral axis as a line through the origin."""
+    """World x-y plane seen from the transducer (looking along +z): each video's lateral axis as a line
+    through the origin."""
 
     def __init__(self, parent=None):
         super().__init__(parent)

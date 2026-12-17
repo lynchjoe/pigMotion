@@ -183,7 +183,7 @@ def test_json_roundtrip(tmp_path):
     p = tmp_path / "sess" / "a.session.json"
     p.parent.mkdir()
     s.save(p)
-    assert json.loads(p.read_text())["version"] == 2   # 2 added "hidden"
+    assert json.loads(p.read_text())["version"] == 2   # 2 added "hidden"; only surface sessions are written as 3
     assert [f.name for f in p.parent.iterdir()] == ["a.session.json"]  # no temp left behind
     assert Session.load(p) == s
 

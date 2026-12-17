@@ -1,6 +1,7 @@
 """Drive the real app through every stage and save PNGs in both themes to docs/screenshots/.
 
     QT_QPA_PLATFORM=offscreen ~/.venvs/pigMotion/bin/python scripts/screenshots.py [--size 1280x800]
+        [--only motion|surface]
 """
 from __future__ import annotations
 
@@ -21,8 +22,9 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 from pigmotion.gui import theme  # noqa: E402
 from pigmotion.gui.app import create_app  # noqa: E402
-from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, export_csv, mark_ends, mark_starts,  # noqa: E402
-                                       measure_widths, pump, settle, wait_until)
+from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, detect_skin, edit_skin_line,  # noqa: E402
+                                       export_csv, export_surface, mark_ends, mark_starts, measure_widths, pump,
+                                       settle, setup_surface, wait_built, wait_until)
 from pigmotion.session import Stage  # noqa: E402
 
 
@@ -33,34 +35,7 @@ def clone(src: str, dst: Path) -> str:
     return str(dst)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--size", default="1280x800")
-    ap.add_argument("--out", default=str(ROOT / "docs" / "screenshots"))
-    args = ap.parse_args()
-    W, H = map(int, args.size.split("x"))
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="pigmotion-shots-"))
-    QSettings.setDefaultFormat(QSettings.IniFormat)
-    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp))   # keep user prefs untouched
-    app = create_app(org="pigmotion-screenshots")
-    from pigmotion.gui.mainwindow import MainWindow
-    win = MainWindow()
-    win.resize(W, H)
-    win.show()
-    pump(50)
-
-    def shot(name: str, view=None, prep=None) -> None:
-        for mode in ("light", "dark"):
-            theme.manager().set_mode(mode)
-            if prep:
-                prep()
-            settle(win, view)
-            win.grab().save(str(out / f"{name}_{mode}.png"))
-        print("saved", name)
-
-    paths = sorted(str(p) for p in (ROOT / "angular_videos").glob("*.mp4"))
+def motion_shots(win, shot, tmp: Path, paths: list[str]) -> None:
     shot("00_empty")
     win.ctrl.new_session(paths, spacing_deg=20.0, path=tmp / "shots.session.json")
     settle(win)
@@ -238,6 +213,117 @@ def main() -> None:
         win.goto(st)
         pg = win.pages[st]
         shot(name, getattr(pg, view) if view else None)
+
+
+def surface_shots(win, shot, tmp: Path, paths: list[str], W: int, H: int) -> None:
+    """The surface workflow on the example videos: real detection, one hand edit, synthetic origin/scale."""
+    win.resize(W, H)
+    pump(100)
+    win.ctrl.new_session(paths, spacing_deg=20.0, path=tmp / "surface.session.json", workflow="surface")
+    settle(win)
+    win.goto(Stage.IMPORT)
+    shot("11a_surface_import")
+    win.goto(Stage.START)
+    mark_starts(win, list(range(len(paths))))
+    win.goto(Stage.END)
+    win.pages[Stage.END]._choice_changed("pick")
+    mark_ends(win, list(range(len(paths))))
+    win.goto(Stage.SEGMENT)
+    sp = win.pages[Stage.SEGMENT]
+    shot("11b_segment_empty", sp.canvas)
+    detect_skin(win, all_videos=True)
+    sp.load(0)
+    sp.go(40)
+    shot("11c_segment_detected", sp.canvas)
+    edit_skin_line(win, 0, 40, dy=-10.0)
+    setup_surface(win)                               # origin, +x, scale, aperture: the cone shows on Segment
+    win.goto(Stage.SEGMENT)
+    sp.load(0)
+    sp.go(40)
+    sp.canvas.sel = len(sp.canvas.points) // 2
+    sp.set_detector_open(True)
+
+    def zoom():
+        sp.canvas.fit_view()
+        sp.canvas.set_view(sp.canvas.fit_scale() * 2.0, QPointF(722, 420))
+    shot("11d_segment_edited", sp.canvas, prep=lambda: sp.canvas.fit_view())
+    shot("11e_segment_zoomed", sp.canvas, prep=zoom)
+    sp.canvas.fit_view()
+    sp.set_detector_open(False)
+    win.goto(Stage.ORIGIN)
+    op = win.pages[Stage.ORIGIN]
+    op.canvas.mouse_img = QPointF(770, 560)
+    shot("12a_origin", op.canvas)
+    op.canvas.mouse_img = None
+    shot("12b_origin_array", op.canvas, prep=op.show_array)
+    op.canvas.fit_view()
+    op.load(4)                                       # the same pixel in another view
+    shot("12c_origin_other_video", op.canvas)
+    win.goto(Stage.VOLUME)
+    vp = win.pages[Stage.VOLUME]
+    wait_built(win)
+    vp.set_step(30)
+    shot("13a_volume_height_map")
+    vp.tabs.setCurrentIndex(1)
+    vp.az.setValue(40)
+    shot("13b_volume_cross_section")
+    vp.tabs.setCurrentIndex(2)
+    shot("13c_volume_3d")
+    vp.set_volume(half_width_mm=80.0, aperture_mm=230.0)   # wider than the measured skin: warnings
+    wait_built(win)
+    vp.tabs.setCurrentIndex(0)
+    shot("13d_volume_warnings")
+    vp.tabs.setCurrentIndex(2)
+    shot("13e_volume_warnings_3d")
+    vp.set_volume(half_width_mm=None, aperture_mm=100.0)
+    wait_built(win)
+    vp.tabs.setCurrentIndex(0)
+    npz, js, files = export_surface(win, tmp / "surface.npz", tensors="every", every=40)
+    print(f"exported {npz} ({npz.stat().st_size / 1e6:.1f} MB) + {len(files)} tensors")
+    shot("13f_volume_exported")
+    # minimum window size
+    win.resize(1024, 680)
+    pump(100)
+    for st, name, view in ((Stage.SEGMENT, "14a_small_segment", "canvas"), (Stage.ORIGIN, "14b_small_origin", "canvas"),
+                           (Stage.VOLUME, "14c_small_volume", None)):
+        win.goto(st)
+        shot(name, getattr(win.pages[st], view) if view else None)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--size", default="1280x800")
+    ap.add_argument("--out", default=str(ROOT / "docs" / "screenshots"))
+    ap.add_argument("--only", choices=("all", "motion", "surface"), default="all",
+                    help="motion: the 00-10 series; surface: the 11-14 series")
+    args = ap.parse_args()
+    W, H = map(int, args.size.split("x"))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="pigmotion-shots-"))
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp))   # keep user prefs untouched
+    app = create_app(org="pigmotion-screenshots")
+    from pigmotion.gui.mainwindow import MainWindow
+    win = MainWindow()
+    win.resize(W, H)
+    win.show()
+    pump(50)
+
+    def shot(name: str, view=None, prep=None) -> None:
+        for mode in ("light", "dark"):
+            theme.manager().set_mode(mode)
+            if prep:
+                prep()
+            settle(win, view)
+            win.grab().save(str(out / f"{name}_{mode}.png"))
+        print("saved", name)
+
+    paths = sorted(str(p) for p in (ROOT / "angular_videos").glob("*.mp4"))
+    if args.only in ("all", "motion"):
+        motion_shots(win, shot, tmp, paths)
+    if args.only in ("all", "surface"):
+        surface_shots(win, shot, tmp, paths, W, H)
     win.close()
     print("screenshots in", out)
 

@@ -322,5 +322,7 @@ class ScalePage(Page):
             self.res_sub.setText(f"{1 / sc.mm_per_px:.2f} px/mm · {sc.mm:g} mm over {sc.px_distance:.1f} px")
         else:
             self.res_lbl.setText("— mm/px")
-            self.res_sub.setText("Needs two points and a distance. Optional: without it, results are in px only.")
+            self.res_sub.setText("Needs two points and a distance. " + (
+                "Required: the surface and the volume are in mm." if self.s.workflow == "surface" else
+                "Optional: without it, results are in px only."))
         self.clear_btn.setEnabled(c.p1 is not None)

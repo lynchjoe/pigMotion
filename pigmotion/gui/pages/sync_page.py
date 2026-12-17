@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QHBoxLayout, QSplitter, QToolButton, QVBoxLayout, 
 
 from ...session import HIDDEN, Session, Stage
 from .. import theme, widgets
+from ..controller import lost_words
 from ..icons import ThemedIcons
 from ..imageview import ImageView
 from ..timeline import ScrubTimeline, StackRow, TrackStack
@@ -40,6 +41,9 @@ def _apply_undo(s: Session, e: dict) -> int:
             else:
                 v.hidden.discard(k)
                 v.clicks[k] = m
+    for j, (profiles, pinned) in e.get("profiles_removed", {}).items():   # surface: the skin lines it dropped
+        s.videos[j].profiles.update(profiles)
+        s.videos[j].pinned |= pinned
     return s._prune_beyond_length()
 
 
@@ -189,6 +193,9 @@ class SyncPage(Page):
                     "or pick each video's last exhalation frame instead.")
         return ("Scrub to the last frame of exhalation and press Mark. Every slice is cropped to the longest "
                 "marked breath (outlined below); shorter ones keep playing past their end.")
+
+    def _next_title(self) -> str:
+        return "Segment" if self.s.workflow == "surface" else "Click"
 
     def picking(self) -> bool:
         return self.mode == "start" or self.s.use_end_frames
@@ -352,7 +359,8 @@ class SyncPage(Page):
         s = self.s
         before = s.use_end_frames if field == "use_end" else getattr(s.videos[i], field)
         return {"i": i, "field": field, "before": before,
-                "clicks_before": [s.marks(j) for j in range(len(s.videos))], "paths": [v.path for v in s.videos]}
+                "clicks_before": [s.marks(j) for j in range(len(s.videos))], "paths": [v.path for v in s.videos],
+                "profiles_before": [(dict(v.profiles), set(v.pinned)) for v in s.videos]}
 
     def _finish_entry(self, e: dict) -> None:
         s = self.s
@@ -363,10 +371,13 @@ class SyncPage(Page):
         e["removed"] = {j: {k: m for k, m in cb.items() if not s.is_frame_done(j, k)}
                         for j, cb in enumerate(e.pop("clicks_before"))}
         e["removed"] = {j: r for j, r in e["removed"].items() if r}
-        touched = set(e["removed"]) | ({i} if i is not None else set())
+        gone = {j: ({k: p for k, p in pb.items() if k not in s.videos[j].profiles}, pins - s.videos[j].pinned)
+                for j, (pb, pins) in enumerate(e.pop("profiles_before"))}
+        e["profiles_removed"] = {j: g for j, g in gone.items() if g[0]}
+        touched = set(e["removed"]) | set(e["profiles_removed"]) | ({i} if i is not None else set())
         # state of the touched videos right after the mark; undo requires it unchanged
-        e["after_state"] = {j: (s.videos[j].start, s.videos[j].end, s.marks(j) if j == i else None)
-                            for j in touched}
+        e["after_state"] = {j: (s.videos[j].start, s.videos[j].end, s.marks(j) if j == i else None,
+                                dict(s.videos[j].profiles)) for j in touched}
         e["use_end_after"] = s.use_end_frames
         self.undo_stack.append(e)
 
@@ -374,9 +385,9 @@ class SyncPage(Page):
         s = self.s
         if e["paths"] != [v.path for v in s.videos] or s.use_end_frames != e["use_end_after"]:
             return False
-        for j, (st, en, cl) in e["after_state"].items():
+        for j, (st, en, cl, pr) in e["after_state"].items():
             v = s.videos[j]
-            if (v.start, v.end) != (st, en) or (cl is not None and s.marks(j) != cl):
+            if (v.start, v.end) != (st, en) or (cl is not None and s.marks(j) != cl) or v.profiles != pr:
                 return False   # changed since the mark (incl. labels picked against the new frame)
             if any(s.is_frame_done(j, k) for k in e["removed"].get(j, {})):
                 return False
@@ -393,6 +404,7 @@ class SyncPage(Page):
         i, s = self.cur, self.s
         v = s.videos[i]
         trial = Session.from_dict(s.to_dict())       # decide everything on a dry run first
+        surface = s.workflow == "surface"
         clear_end = False
         if self.mode == "start":
             if f == v.start:
@@ -405,13 +417,18 @@ class SyncPage(Page):
             parts = []
             if clear_end:
                 parts.append(f"Frame {f} is after this video's end frame ({v.end}); the end frame will be cleared.")
-            if lost:
+            if lost and surface:
+                parts.append(f"{lost_words(s, lost)} will be discarded" + (
+                    " (this video's lines were drawn against the old start; its auto-detected lines are dropped "
+                    "too and can be detected again)." if v.pinned else "."))
+            elif lost:
                 parts.append(f"{lost} frame label{'s' if lost != 1 else ''} (clicks or not-visible marks) will be "
                              "discarded" + (" (this video's own labels were picked against the old start)."
                                             if v.clicks or v.hidden else "."))
             if parts and not widgets.confirm(
                     self, "Move start frame?", f"{v.name}: start {old} → frame {f}.\n\n" + "\n".join(parts),
-                    f"Move start{' and discard ' + str(lost) + ' labels' if lost else ''}", "Keep current start"):
+                    f"Move start{' and discard ' + lost_words(s, lost, short=True) if lost else ''}",
+                    "Keep current start"):
                 return
         else:
             if f == v.end:
@@ -420,9 +437,9 @@ class SyncPage(Page):
             old = "unset" if v.end is None else f"frame {v.end}"
             if lost and not widgets.confirm(
                     self, "Move end frame?",
-                    f"{v.name}: end {old} → frame {f}.\n\nThe common length shrinks, so {lost} frame label"
-                    f"{'s' if lost != 1 else ''} (clicks or not-visible marks) beyond it will be discarded.",
-                    f"Move end and discard {lost} labels", "Keep current end"):
+                    f"{v.name}: end {old} → frame {f}.\n\nThe common length shrinks, so "
+                    f"{lost_words(s, lost, labels=True)} beyond it will be discarded.",
+                    f"Move end and discard {lost_words(s, lost, short=True)}", "Keep current end"):
                 return
         e = self._begin_entry(i, "start" if self.mode == "start" else "end")
         if self.mode == "start":
@@ -436,6 +453,10 @@ class SyncPage(Page):
             s.set_end(i, f)
             self._finish_entry(e)
             self._commit("end")
+        dropped = sum(len(g[0]) for g in e["profiles_removed"].values())
+        if dropped:                                  # surface: auto-detected lines go without a prompt
+            self.ctrl.message.emit(f"{dropped} skin line{'s' if dropped != 1 else ''} of the old frames dropped "
+                                   "(⌘/Ctrl+Z brings them back, or detect again on Segment)")
         nxt = self._next_needing(i)
         if nxt is not None:
             self.load(nxt)
@@ -450,13 +471,15 @@ class SyncPage(Page):
         e = self.undo_stack.pop()
         if not self._entry_valid(e):
             self.undo_stack.clear()
-            self.ctrl.message.emit("Can't undo: that video's frames or clicks changed since the mark")
+            self.ctrl.message.emit("Can't undo: that video's frames or "
+                                   f"{'skin lines' if self.s.workflow == 'surface' else 'clicks'} changed since the mark")
             return
         trial = Session.from_dict(self.s.to_dict())
         if _apply_undo(trial, e):
             # restoring would shrink L below clicks placed after the mark: never delete those
             self.undo_stack.clear()
-            self.ctrl.message.emit("Can't undo: clicks placed since the mark would be lost")
+            self.ctrl.message.emit(f"Can't undo: {'skin lines edited' if self.s.workflow == 'surface' else 'clicks placed'}"
+                                   " since the mark would be lost")
             return
         s, i = self.s, e["i"]
         _apply_undo(s, e)
@@ -484,8 +507,9 @@ class SyncPage(Page):
         if lost and not widgets.confirm(
                 self, "Change how slices end?",
                 f"Switching to '{'pick end frames' if use else 'crop to shortest'}' shortens the common length, "
-                f"so {lost} frame label{'s' if lost != 1 else ''} beyond it will be discarded.",
-                f"Switch and discard {lost} labels", "Keep current choice"):
+                f"so {lost_words(self.s, lost, labels=True).replace(' (clicks or not-visible marks)', '')} beyond it "
+                "will be discarded.",
+                f"Switch and discard {lost_words(self.s, lost, short=True)}", "Keep current choice"):
             self.choice.set_value("pick" if self.s.use_end_frames else "crop")
             return
         e = self._begin_entry(None, "use_end")
@@ -573,11 +597,11 @@ class SyncPage(Page):
             left = sum(x.end is None for x in s.videos)
             L = s.common_length()
             self.done_lbl.setText("" if left else f"All end frames marked (L = {L} frames, the longest breath). "
-                                                  "Continue to Click →")
+                                                  f"Continue to {self._next_title()} →")
         else:
             L = s.common_length()
             self.marked_lbl.setText(f"Start frame {v.start} · kept frames {v.start}–{v.start + L - 1}" if L else "")
-            self.done_lbl.setText("Ready. Continue to Click →" if L else "")
+            self.done_lbl.setText(f"Ready. Continue to {self._next_title()} →" if L else "")
         self.timeline.set_markers(*self._markers(i))
         self._update_mark_state()
 

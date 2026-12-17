@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDoubleSpinBox, 
 from ...session import Session, Stage, parse_leading_number
 from .. import theme
 from .. import widgets
+from ..controller import lost_words
 from ..icons import icon
 from ..widgets import ElidedLabel, NoWheelSpinBox, button, card, label, scroll_column
 from .base import Page
@@ -130,6 +131,7 @@ class ImportPage(Page):
         side.addWidget(c)
 
         c, lay = card("Click stride")
+        self.stride_card = c              # motion workflow only
         row = QHBoxLayout()
         row.addWidget(label("Click every"))
         self.stride = NoWheelSpinBox()
@@ -231,6 +233,7 @@ class ImportPage(Page):
         self.stride.blockSignals(True)
         self.stride.setValue(s.stride)
         self.stride.blockSignals(False)
+        self.stride_card.setVisible(s.workflow != "surface")
         # status
         states = [self.ctrl.state(i) for i in range(n)]
         if not n:
@@ -286,7 +289,9 @@ class ImportPage(Page):
             if not widgets.confirm(
                     self, "Change angles of marked videos?",
                     f"{what} changes the angle of {len(moved)} video(s) that already have picks:\n\n{lines}\n\n"
-                    "Their start frames and clicks stay valid; only the fusion geometry changes.",
+                    + ("Their start frames and skin lines stay valid; only the surface geometry changes."
+                       if self.s.workflow == "surface" else
+                       "Their start frames and clicks stay valid; only the fusion geometry changes."),
                     "Change angles", "Keep current angles"):
                 self.refresh("angles")       # put the radio / spin box back
                 return False
@@ -306,10 +311,11 @@ class ImportPage(Page):
         trial = Session.from_dict(self.s.to_dict())
         lost = sum(trial.remove_video(i) for i in reversed(rows))
         names = ", ".join(self.s.videos[i].name for i in rows)
+        what = lost_words(self.s, lost)
         if lost and not widgets.confirm(self, "Remove videos?",
-                                        f"Remove {names} from the session? {lost} click{'s' if lost != 1 else ''} "
+                                        f"Remove {names} from the session? {what} "
                                         "will be discarded. The files are not touched.",
-                                        f"Remove and discard {lost} clicks", "Keep"):
+                                        f"Remove and discard {what}", "Keep"):
             return
         for i in reversed(rows):
             self.s.remove_video(i)            # the others keep their angles (core rule)
