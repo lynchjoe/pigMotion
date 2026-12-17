@@ -13,8 +13,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QPro
 from ...fusion import fuse_session
 from ...session import HIDDEN, Stage
 from .. import theme, widgets
+from ..controller import snapshot
 from ..icons import ThemedIcons
 from ..imageview import ImageView, marker, outlined_text, pill, pill_rect
+from ..jobs import Runner
 from ..plots import PathPlot, TracePlot
 from ..timeline import FrameTrack
 from ..widgets import ElidedLabel, NoWheelSpinBox, button, card, label, scroll_column
@@ -179,6 +181,12 @@ class ClickPage(Page):
         self._fuse_timer.setSingleShot(True)
         self._fuse_timer.setInterval(30)
         self._fuse_timer.timeout.connect(self._recompute)
+        # live fusion runs on a worker (jobs.Runner); one solve at a time, see _recompute
+        self._fuser = Runner(self, "fuse")
+        self._fuser.finished.connect(self._on_fused)
+        self._fusing = False
+        self._fuse_again = False            # the session changed while a solve was running
+        self._fuse_token = 0                # token of the solve whose result is still wanted (0: none)
         ctrl.frames.frameReady.connect(self._on_frame)
         # B1: an undo entry is (video, k); any change of start/length/video list remaps that -> drop history
         ctrl.changed.connect(self._on_changed_any)
@@ -381,6 +389,16 @@ class ClickPage(Page):
             self._hold_finish()
         self.undo_stack.clear()
         self.idx = 0
+        self.result = None                  # another session's fit; a solve still running is dropped too
+        self._fuse_token = 0
+
+    def shutdown(self) -> None:
+        self._fuse_timer.stop()
+        self._fuser.shutdown()
+
+    def fusion_idle(self) -> bool:
+        """No live fusion pending or running: the plots and RMS table show the current labels."""
+        return not self._fusing and not self._fuse_timer.isActive()
 
     def leave(self) -> None:
         if self.run is not None:     # leaving the page ends a run like a release (saved, undoable)
@@ -837,13 +855,31 @@ class ClickPage(Page):
             self.table.scrollToItem(self.table.item(0, cur))
 
     def _recompute(self) -> None:
+        """Start the live fusion of the session as it is now, on the worker thread. While a solve runs,
+        changes only mark it for one re-run when it finishes (the labels then, not one solve per change)."""
         s = self.s
         if not self.isVisible() or s.common_length() is None:
             return
-        try:
-            r = fuse_session(s, include_incomplete=True)
-        except ValueError:
+        if self._fusing:
+            self._fuse_again = True
             return
+        snap = snapshot(s)                  # the GUI keeps editing the session while the worker reads
+        self._fusing, self._fuse_again = True, False
+        self._fuse_token = self._fuser.start(lambda job: fuse_session(snap, include_incomplete=True))
+
+    def _on_fused(self, token: int, r, err: str) -> None:
+        wanted = token == self._fuse_token  # else: of a session since replaced (on_reset)
+        self._fusing = False
+        again, self._fuse_again = self._fuse_again, False
+        if again:
+            self._recompute()
+        # r is None: ValueError (nothing to fuse yet). A fit of another video list or length is being redone.
+        if (r is not None and wanted and self.isVisible() and len(r.used) == len(self.s.videos)
+                and r.length == self.s.common_length()):
+            self._show_result(r)
+
+    def _show_result(self, r) -> None:
+        s = self.s
         self.result = r
         L = r.length
         k = np.arange(L)

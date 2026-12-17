@@ -503,11 +503,12 @@ interpolated); uᵢₖ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢₖ = pyᵢ(k) −
   carries the path through (cubic through gaps, including gaps across the seam,
   so it keeps the entry velocity); they are flagged (`bridged`, `n_views` = 0), drawn dashed
   and listed in the checklist. Not a blocker.
-- Solved densely with numpy (≈ 2–3.5 ms for the 9-video demo, L = 131, closed
-  fit plus the open σ pass and the open fit for the closure gap, active set
-  included); with λ = 0
-  frame by frame (pseudo-inverse); singular systems (e.g. λ = 0 and one view, or
-  gaps) give the minimum-norm solution, never an exception. One view inside its
+- Solved by sparse LU (scipy): each frame couples only to its two neighbours
+  either side, so the cost grows with L, not L³ (≈ 25 ms at L = 1700 with four
+  videos: closed fit plus the open σ pass and the open fit for the closure gap,
+  active set included). With λ = 0 frame by frame (pseudo-inverse). Singular
+  systems (λ = 0 and one view or gaps; an open fit whose views all share one
+  plane) give the minimum-norm solution, never an exception. One view inside its
   zone gives its in-plane point u·a. μ = 0 (no dead-zone term) with λ = 0 is
   plain per-frame least squares.
 

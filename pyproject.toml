@@ -7,7 +7,7 @@ name = "pigmotion"
 version = "0.1.0"
 description = "Fuse multi-angle ultrasound feature tracks into a 3D respiratory motion trajectory"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "opencv-python-headless>=4.8"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "opencv-python-headless>=4.8"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]

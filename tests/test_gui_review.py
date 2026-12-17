@@ -442,6 +442,7 @@ def test_live_panel_matches_results_when_complete(win):
     win.ctrl.commit("orient")
     _known_clicks(win, cp, lambda k: (math.sin(k / 30) * 5, k / 40, -k / 60))
     cp._recompute()
+    wait_until(cp.fusion_idle, 5, "live fusion")
     live = cp.result
     assert win.goto(Stage.EXPORT)
     res = win.pages[Stage.EXPORT].result

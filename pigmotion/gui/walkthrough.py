@@ -42,6 +42,9 @@ def settle(win, view=None, timeout: float = 15.0) -> None:
     """Wait for video loading, frame decodes and a sharp frame in `view`."""
     wait_until(lambda: not win.ctrl.pool.busy(), timeout, "videos to open")
     wait_until(win.ctrl.frames.idle, timeout, "decoder idle")
+    click = win.pages.get(Stage.CLICK)
+    if click is not None:
+        wait_until(click.fusion_idle, timeout, "live fusion")
     if view is not None:
         wait_until(lambda: not view.low_res, timeout, "sharp frame")
     pump(30)

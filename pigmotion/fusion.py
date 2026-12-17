@@ -28,8 +28,11 @@ no longer shrinks a feature that every view sees (the earlier quadratic mu_i (n_
 lam = smoothing * fps^4 with smoothing in s^4, the frame-rate-free weight of integral |p''|^2 dt against
 integral of the data term: a smoothing-spline cutoff near (n_views / smoothing)^(1/4) / (2 pi) Hz.
 Frames with no view are bridged by the smoothness term (cubic through gaps, linear past the ends) and
-flagged in `bridged`. Both systems are solved densely; singular ones (lam = 0 with gaps) by lstsq
-(minimum norm). Pixels are assumed square, so one mm_per_px applies to x, y and z.
+flagged in `bridged`. Both systems are banded (each frame couples to its two neighbours either side; the
+closed fit adds the seam entries) and solved by sparse LU, so the cost grows with L, not L^3. lam = 0
+decouples the frames (per-frame pseudo-inverse). An open fit whose views leave a direction v unseen is singular
+along p_k = k v and gets the minimum-norm solution (_solve); its bordered system has a dense column, so that
+one case costs ~L^2 (0.1 s at L = 2000). Pixels are assumed square, so one mm_per_px applies to x, y and z.
 """
 from __future__ import annotations
 
@@ -38,6 +41,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spl
 
 from .session import DEFAULT_FEATURE_WIDTH_MM, DEFAULT_SLICE_MM, DEFAULT_SMOOTHING_S4, NOMINAL_MM_PER_PX, Session
 
@@ -177,40 +182,47 @@ def _free(L: int, closed: bool) -> int:
     return max(L - 2 if closed else L - 1, 0)
 
 
-def _smoother(L: int, lam: float, closed: bool = True) -> np.ndarray:
-    """lam * R^T R over the free frames 1..n (module docstring: stencil set), (n, n)."""
+def _smoother(L: int, lam: float, closed: bool = True) -> sp.csc_matrix:
+    """lam * R^T R over the free frames 1..n (module docstring: stencil set), sparse (n, n): pentadiagonal,
+    plus the frame 1 <-> frame n seam entries when closed."""
     n = _free(L, closed)
-    if lam <= 0 or n == 0:
-        return np.zeros((n, n))
+    if lam <= 0 or n == 0 or (not closed and L < 3):
+        return sp.csc_matrix((n, n))
     if closed:                               # cycle of N = L-1 points, one stencil per centre, indices mod N
         N = L - 1
-        R = np.zeros((N, N))
-        for j in range(N):
-            R[j, (j - 1) % N] += 1.0
-            R[j, j] -= 2.0
-            R[j, (j + 1) % N] += 1.0
+        j = np.arange(N)
+        cols = np.concatenate([(j - 1) % N, j, (j + 1) % N])
     else:
-        if L < 3:
-            return np.zeros((n, n))
-        R = np.zeros((L - 2, L))
+        N = L
         j = np.arange(L - 2)
-        R[j, j], R[j, j + 1], R[j, j + 2] = 1.0, -2.0, 1.0
+        cols = np.concatenate([j, j + 1, j + 2])
+    vals = np.repeat([1.0, -2.0, 1.0], len(j))
+    R = sp.coo_matrix((vals, (np.tile(j, 3), cols)), shape=(len(j), N)).tocsc()   # repeated entries add (N = 2)
     R = R[:, 1:]                              # p_0 = 0 eliminated
-    return lam * (R.T @ R)
+    return (lam * (R.T @ R)).tocsc()
 
 
-def _solve(M: np.ndarray, b: np.ndarray, regular: bool) -> np.ndarray:
-    """M x = b; minimum-norm least squares unless the caller established M is regular (never raises)."""
-    if M.size == 0:
+def _solve(M, b: np.ndarray, null: np.ndarray | None = None) -> np.ndarray:
+    """M x = b for sparse symmetric M, by sparse LU. null: (n, r) orthonormal basis of M's null space when the
+    caller established that M is singular; then x is the minimum-norm least-squares solution, from the
+    bordered system [[M, Z], [Z^T, 0]] [x; t] = [b; 0]. Never raises: dense lstsq if the factorisation fails."""
+    n = M.shape[0]
+    if n == 0:
         return np.zeros(0)
-    if regular:
-        try:
-            x = np.linalg.solve(M, b)
-            if np.all(np.isfinite(x)):
-                return x
-        except np.linalg.LinAlgError:
-            pass
-    return np.linalg.lstsq(M, b, rcond=1e-12)[0]
+    K, rhs = M, b
+    if null is not None and null.shape[1]:
+        if not b.any():
+            return np.zeros(n)
+        Z = sp.csc_matrix(null * (abs(M.diagonal()).mean() or 1.0))   # on M's scale
+        K = sp.bmat([[M, Z], [Z.T, None]], format="csc")
+        rhs = np.concatenate([b, np.zeros(Z.shape[1])])
+    try:
+        x = spl.splu(sp.csc_matrix(K)).solve(rhs)[:n]
+        if np.all(np.isfinite(x)):
+            return x
+    except RuntimeError:                     # "Factor is exactly singular"
+        pass
+    return np.linalg.lstsq(M.toarray(), b, rcond=1e-12)[0]
 
 
 def _solve_xy(u0, m, A, Nn, wn, tn, S, closed: bool) -> np.ndarray:
@@ -227,24 +239,22 @@ def _solve_xy(u0, m, A, Nn, wn, tn, S, closed: bool) -> np.ndarray:
     NN = Nn[:, :, None] * Nn[:, None, :]
     B = np.einsum("vk,vab->kab", mf, AA) + np.einsum("vk,vab->kab", wk, NN)
     rhs = np.einsum("vk,va->ka", u0[:, 1:n + 1], A) + np.einsum("vk,va->ka", wk * tn[:, 1:n + 1], Nn)
-    if not S.any():                          # frames decouple: per-frame minimum-norm solve
+    if not S.count_nonzero():                # frames decouple: per-frame minimum-norm solve
         p[1:n + 1] = np.einsum("kab,kb->ka", np.linalg.pinv(B, rcond=1e-10), rhs)
         return p
     # p_0 fixed: the cyclic smoother's null space (constants) is gone, so M is regular. Open: the null space
-    # is p_k = k v; M is singular iff every data block annihilates the same v (summed blocks singular)
-    if closed:
-        regular = True
-    else:
-        ev = np.linalg.eigvalsh(B.sum(axis=0))
-        regular = ev[1] > 0 and ev[0] > 1e-10 * ev[1]
-    M = np.zeros((2 * n, 2 * n))
-    j = np.arange(n)
-    for a in range(2):
-        for c in range(2):
-            M[2 * j + a, 2 * j + c] = B[:, a, c]
-    M[0::2, 0::2] += S
-    M[1::2, 1::2] += S
-    p[1:n + 1] = _solve(M, rhs.reshape(-1), regular).reshape(n, 2)
+    # is p_k = k v; M is singular iff every data block annihilates the same v (summed blocks singular).
+    # A direction seen 1e-10 times weaker than the other counts as unseen (views ~1e-3 deg apart).
+    null = None
+    if not closed:
+        ev, vec = np.linalg.eigh(B.sum(axis=0))
+        sing = ev <= (1e-10 * ev[1] if ev[1] > 0 else np.inf)
+        if sing.any():
+            k = np.arange(1.0, n + 1)
+            null = np.kron(k[:, None] / np.linalg.norm(k), vec[:, sing])     # rows (frame, axis) like M
+    # unknowns interleaved (x_1, y_1, x_2, ...): 2x2 data blocks on the diagonal + S on each axis
+    M = sp.bsr_matrix((B, np.arange(n), np.arange(n + 1)), shape=(2 * n, 2 * n)) + sp.kron(S, sp.identity(2))
+    p[1:n + 1] = _solve(M, rhs.reshape(-1), null).reshape(n, 2)
     return p
 
 
@@ -280,10 +290,11 @@ def _fit_z(w0, m, S, closed: bool) -> np.ndarray:
         return z
     cnt = m[:, 1:n + 1].sum(axis=0).astype(float)
     rhs = w0[:, 1:n + 1].sum(axis=0)
-    if not S.any():
+    if not S.count_nonzero():
         z[1:n + 1] = np.where(cnt > 0, rhs / np.maximum(cnt, 1), 0.0)
         return z
-    z[1:n + 1] = _solve(np.diag(cnt) + S, rhs, closed or bool(cnt.any()))
+    if closed or cnt.any():                  # else: open with no data, singular along z_k = k, rhs = 0 -> z = 0
+        z[1:n + 1] = _solve(sp.diags(cnt) + S, rhs)
     return z
 
 
