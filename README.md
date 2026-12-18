@@ -7,7 +7,8 @@ sound-speed volume for a ray tracer (see *Surface workflow* below).
 
 Geometry: depth (image down) is world +z in every video. Video *i* at angle θᵢ
 has its image-right axis along aᵢ = (cos θᵢ, sin θᵢ) in world x–y
-(`flip_y` → (cos θᵢ, −sin θᵢ)). The +x label on the reference (≈0°) video sets
+(`flip_y` → (cos θᵢ, −sin θᵢ); components exchanged when the 0° image lies along y, `ref_axis`). The
+image-right label on the reference (≈0°) video sets
 the sign of image-right for all videos. Videos are time-aligned by a
 user-picked start frame and cropped to a common length L (the longest marked
 breath when end frames are picked, else the shortest remaining run).
@@ -107,9 +108,13 @@ instruction and Back / Next buttons.
    restores; ⌘/Ctrl+Z undoes the whole hold in one step. Pressing on an existing
    point still drags it. The session is saved at most once a second during a
    run and always on release.
-5. **Orientation** — on the ≈0° reference frame click the badge on the side
-   that is +x; tick *Flip y handedness* if the probe angles increase clockwise
-   seen from the transducer (looking along +z, into the tissue). Required before export.
+5. **Orientation** — two answers name x and y as your own lab axes. (1) The right
+   side of the ≈0° image points along +x, −x, +y or −y. (2) The right side of the
+   image closest to 90° points toward + or − the other axis (at an angle other
+   than 90° it only leans that way; any video off 0° settles it). Use the buttons
+   or click a badge on the image; *Showing* switches between the two images.
+   The two answers are independent: changing one never changes the other. Both are required before
+   export (the second only when some video is off the 0° line); it has no default.
 6. **Scale** — click two points on the depth scale bar (drag to refine, Shift
    keeps it vertical, the loupe magnifies), enter the distance in cm or mm.
    Further clicks never reset the points (use *Clear points*). A scale outside
@@ -126,7 +131,7 @@ instruction and Back / Next buttons.
 8. **Results** — table (with a *views* column), *Plots* and *3D* tabs, fit
    residuals, *Smoothing* slider and *Slice thickness*, *Export CSV…* (writes
    `name.csv` + `name.json`, see `pigmotion.export`) and *Copy to clipboard*
-   (tab-separated). Until +x is labelled, x/y are marked provisional (*) and
+   (tab-separated). Until the orientation is labelled, x/y are marked provisional (*) and
    export is blocked. Exporting with incomplete videos or bridged frames asks
    first and lists which videos are fused. Selecting a table row moves the
    current-frame marker in the plots and the 3D view (and the 3D frame slider
@@ -318,7 +323,8 @@ strictly increasing x; the line is their linear interpolation and exists only on
 
 `@dataclass Session`: fields `videos`, `angle_mode` ("fixed" | "filename" |
 "custom"), `spacing_deg`, `use_end_frames=False`, `stride=1`,
-`x_positive: "right" | "left" | None`, `flip_y=False`, `scale`, `stage`,
+`x_positive: "right" | "left" | None`, `flip_y=False`, `ref_axis="x"`, `perp_labelled=True` (the GUI starts
+new sessions with False until the second orientation question is answered), `scale`, `stage`,
 `smoothing` (λ in s⁴, default 1e-3), `slice_mm` (default 3), `workflow` ("motion" | "surface"),
 `origin: (ox, oy) | None` (px, shared by all videos: ox = image column of the rotation axis, oy = depth row
 of the volume origin), `volume: VolumeSettings`, `skin: SkinSettings`.
@@ -348,8 +354,15 @@ Construction and angles
 
 Orientation
 - `reference_video_index() -> int | None`: video with angle closest to 0°;
-  label +x there.
+  the first orientation label is made there.
 - `x_sign -> ±1` (+1 when `x_positive` is "right" or unset), `lateral_axis(i) -> (cx, cy)`.
+- Image-right of a video at angle θ points along x_sign·(cos θ·e_ref + s·sin θ·e_other), s = −1 with
+  `flip_y`, e_ref = the `ref_axis` unit vector. The GUI sets the three fields from two labels:
+  `set_right_sides(right_0, right_perp=None, perp_angle_deg=90)` with values "+x" | "-x" | "+y" | "-y";
+  `right_side(angle_deg) -> str | None` reads them back (along `ref_axis` at 0°/180°, else the side of the
+  other axis the image leans to); `perpendicular_video_index()` = the video closest to 90°.
+  `handedness_text()`: the labels fix the handedness of (x, y, z) only together with the probe's turning
+  sense, which the software is not told.
 
 Frames and slices (setters validate and raise `ValueError`; return clicks removed)
 - `set_start(i, frame | None) -> int`, `set_end(i, frame | None) -> int`,
@@ -390,7 +403,7 @@ Clicks and progress
   period 180°, linearly between the nearest measured angles; one measured
   video → constant; none → 5 mm), `half_extent_px(i)` = h_i (below).
 - `problems() -> list[str]`: what is still missing before export. Workflow "surface": start/end frames,
-  frames without a skin line, origin, +x, scale, invalid volume settings (clicks and widths play no part).
+  frames without a skin line, origin, orientation, scale, invalid volume settings (clicks and widths play no part).
 
 Skin lines (workflow "surface")
 - `set_profile(i, k, points, pinned=False)` (≥ 2 points, stored sorted by x; `pinned=True` marks it
@@ -427,7 +440,8 @@ Persistence
 ### `pigmotion.fusion`
 
 Smoothed whole-breath fit. Per video i: lateral axis aᵢ = (cos θᵢ, sin θᵢ)
-(`flip_y` → (cos θᵢ, −sin θᵢ)), in-plane normal nᵢ = aᵢ rotated by +90°;
+(`flip_y` → (cos θᵢ, −sin θᵢ); `ref_axis="y"` exchanges the two components), in-plane normal nᵢ = aᵢ
+rotated by +90°;
 V_k = videos whose resolved state at k is a position (clicked or
 interpolated); uᵢₖ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢₖ = pyᵢ(k) − pyᵢ(0).
 
@@ -512,7 +526,7 @@ interpolated); uᵢₖ = x_sign·(pxᵢ(k) − pxᵢ(0)), wᵢₖ = pyᵢ(k) −
   zone gives its in-plane point u·a. μ = 0 (no dead-zone term) with λ = 0 is
   plain per-frame least squares.
 
-- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, fps=30.0, mm_per_px=None, names=None, smoothing=1e-3, half_extent_px=None, sigma_px=None, mu=None, closed=True) -> FusionResult`:
+- `fuse(tracks (V, L, 2), angles_deg, *, x_sign=1, flip_y=False, ref_axis="x", fps=30.0, mm_per_px=None, names=None, smoothing=1e-3, half_extent_px=None, sigma_px=None, mu=None, closed=True) -> FusionResult`:
   NaN = no position. A video has a position at k if its track is finite at k
   and at 0. `mu` overrides μ (unclamped, no first pass); `sigma_px` fixes σ.
 - `fuse_session(session, include_incomplete=False, **overrides)`: only complete
@@ -588,10 +602,12 @@ without the pull.
 ### `pigmotion.surface`
 
 World frame as in `fusion`: the probe rotates about its central depth axis = z, +z deeper; video i has
-image-right along x_sign·aᵢ, aᵢ = (cos θᵢ, sin θᵢ) (`flip_y`: (cos θᵢ, −sin θᵢ)). Handedness: seen from the
-transducer looking along +z, +y is 90° counter-clockwise from +x, so (x, y, z) is **left-handed** and
-(x, y, −z) is right-handed. `flip_y` = the probe angles increase clockwise seen from the transducer; the
-world frame is the same either way. The array (ray check only) lies on the sphere of radius `depth_mm` about
+image-right along x_sign·aᵢ, aᵢ = (cos θᵢ, sin θᵢ) (`flip_y`: (cos θᵢ, −sin θᵢ); `ref_axis="y"`: components
+exchanged). x and y are the lab axes named in the Orientation step. Handedness: the views assume that, seen
+from the transducer looking along +z, +y is 90° counter-clockwise from +x, so (x, y, z) is **left-handed** and
+(x, y, −z) is right-handed. Whether your labels give that depends on which way the probe turns
+(`Session.handedness_text()`, written to the export as `handedness`); if they give the other handedness the
+height map and 3D views are mirror images, the exported numbers are unaffected. The array (ray check only) lies on the sphere of radius `depth_mm` about
 the origin on the z < 0 side, apex (0, 0, −depth_mm). With origin (ox, oy) px and m = mm/px, a skin-line
 point (px, py) of video i is at
 

@@ -14,7 +14,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, QPointF, QSettings, QStandardPaths, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
-from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, export_csv, mark_starts, pump,  # noqa: E402
+from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, export_csv, label_orientation, mark_starts, pump,  # noqa: E402
                                        settle, wait_until)
 from pigmotion.session import Session, Stage  # noqa: E402
 
@@ -60,7 +60,7 @@ def test_full_walkthrough_exports_csv(win, tmp_path):
     assert s.click_progress()[0] == s.click_progress()[1]
     assert [v.angle_deg for v in s.videos] == [0, 20, 40]
     win.goto(Stage.ORIENT)
-    win.pages[Stage.ORIENT].set_side("right")
+    label_orientation(win)
     win.goto(Stage.SCALE)
     win.pages[Stage.SCALE].set_points((1427.0, 147.0), (1427.0, 707.0), 10.0, "cm")
     assert s.scale.mm_per_px == pytest.approx(100 / 560)

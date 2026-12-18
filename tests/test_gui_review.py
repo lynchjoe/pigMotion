@@ -24,7 +24,7 @@ from PySide6.QtCore import QPoint, QPointF, QSettings, QStandardPaths, Qt  # noq
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from pigmotion.gui.walkthrough import pump, settle, wait_until  # noqa: E402
+from pigmotion.gui.walkthrough import label_orientation, pump, settle, wait_until  # noqa: E402
 from pigmotion.session import Session, Stage  # noqa: E402
 
 VIDEOS = sorted((Path(__file__).resolve().parents[1] / "angular_videos").glob("*.mp4"))
@@ -393,6 +393,7 @@ def test_orientation_badge_scale_clicks_and_export(win, tmp_path):
     QTest.mouseClick(op.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(int(max(left_edge + 14, 10)) + 30, op.canvas.height() // 2))
     pump(5)
     assert win.ctrl.session.x_positive == "left"
+    label_orientation(win, "-x", "-y")                  # second question: same turning sense as before
     # scale: two real clicks 300 image px apart vertically, 1.5 cm
     assert win.goto(Stage.SCALE)
     sp = win.pages[Stage.SCALE]

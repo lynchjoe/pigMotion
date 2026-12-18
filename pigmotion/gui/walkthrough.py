@@ -163,13 +163,23 @@ def edit_skin_line(win, i: int, k: int, dy: float = 12.0) -> list[tuple[float, f
     return win.ctrl.session.get_profile(i, k)
 
 
+def label_orientation(win, right_0: str = "+x", right_90: str = "+y") -> None:
+    """Answer both Orientation questions so that image-right is right_0 at 0° and right_90 at 90°."""
+    op, s = win.pages[Stage.ORIENT], win.ctrl.session
+    op.set_right_0(right_0)
+    pi = s.perpendicular_video_index()
+    if pi is not None:
+        up = math.sin(math.radians(s.videos[pi].angle_deg)) > 0
+        op.set_right_perp(right_90 if up else ("-" if right_90[0] == "+" else "+") + right_90[1])
+
+
 def setup_surface(win, origin=DEMO_ORIGIN, scale=DEMO_SCALE, x_positive: str = "right",
                   aperture_mm: float | None = DEMO_APERTURE_MM) -> None:
-    """Origin, +x, scale and the aperture through their pages."""
+    """Origin, orientation, scale and the aperture through their pages."""
     win.goto(Stage.ORIGIN)
     win.pages[Stage.ORIGIN].set_origin(*origin)
     win.goto(Stage.ORIENT)
-    win.pages[Stage.ORIENT].set_side(x_positive)
+    label_orientation(win, *(("+x", "+y") if x_positive == "right" else ("-x", "-y")))
     win.goto(Stage.SCALE)
     win.pages[Stage.SCALE].set_points(*scale)
     win.goto(Stage.VOLUME)

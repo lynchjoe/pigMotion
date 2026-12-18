@@ -55,6 +55,8 @@ DEFAULT_SLICE_MM = 3.0            # elevational slice thickness
 DEFAULT_FEATURE_WIDTH_MM = 5.0    # used while no feature width is measured
 NOMINAL_MM_PER_PX = 0.2           # converts the mm defaults above when no scale is set
 _LEADING_NUM = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
+_DIRECTIONS = ("+x", "-x", "+y", "-y")
+_SIN_MIN = 1e-6          # |sin angle| below this: the video lies along the 0 / 180 deg line
 
 
 class Stage(str, Enum):
@@ -64,7 +66,7 @@ class Stage(str, Enum):
     START = "start"     # pick first inhalation frame per video
     END = "end"         # pick last exhalation frame per video, or skip
     CLICK = "click"     # click the feature on slice frames
-    ORIENT = "orient"   # +x direction label on reference video, y flip
+    ORIENT = "orient"   # where image-right points on the 0 deg and ~90 deg videos
     SCALE = "scale"     # scale-bar calibration
     WIDTH = "width"     # feature width on frame 0 of each video (optional)
     EXPORT = "export"
@@ -254,8 +256,12 @@ class Session:
     spacing_deg: float = 20.0
     use_end_frames: bool = False
     stride: int = 1
-    x_positive: str | None = None       # image direction that is +x on the reference video: "right" | "left"
-    flip_y: bool = False                # False: lateral axis (cos t, sin t); True: (cos t, -sin t)
+    # Orientation, see right_side(): image-right of a video at angle t points along
+    # x_sign * (cos t * e_ref + s sin t * e_other), s = -1 with flip_y, e_ref / e_other = the ref_axis / other axis
+    x_positive: str | None = None       # image side that is +ref_axis on the reference video: "right" | "left"
+    flip_y: bool = False
+    ref_axis: str = "x"                 # world axis the reference (0 deg) image's lateral direction lies along
+    perp_labelled: bool = True          # the second label (flip_y) was given; the GUI starts new sessions False
     scale: ScaleCalibration = field(default_factory=ScaleCalibration)
     stage: Stage = Stage.IMPORT
     smoothing: float = DEFAULT_SMOOTHING_S4   # lambda in s^4 (fusion.py)
@@ -399,7 +405,7 @@ class Session:
 
     # -- orientation -----------------------------------------------------
     def reference_video_index(self) -> int | None:
-        """Video whose angle is closest to 0 deg (mod 360): where the +x label is made."""
+        """Video whose angle is closest to 0 deg (mod 360): where the first orientation label is made."""
         if not self.videos:
             return None
         return min(range(len(self.videos)),
@@ -413,8 +419,75 @@ class Session:
     def lateral_axis(self, i: int) -> tuple[float, float]:
         """Video i's lateral axis in world x-y; delegates to fusion.lateral_axes (single convention)."""
         from .fusion import lateral_axes   # local: fusion imports session
-        a = lateral_axes([self.videos[i].angle_deg], self.flip_y)[0]
+        a = lateral_axes([self.videos[i].angle_deg], self.flip_y, self.ref_axis)[0]
         return float(a[0]), float(a[1])
+
+    def perpendicular_video_index(self) -> int | None:
+        """Video whose plane is closest to 90 deg from the 0 deg one (largest |sin angle|): where the second
+        orientation question is asked. None when every video lies along 0 / 180 deg."""
+        if not self.videos:
+            return None
+        i = max(range(len(self.videos)), key=lambda j: abs(math.sin(math.radians(self.videos[j].angle_deg))))
+        return i if abs(math.sin(math.radians(self.videos[i].angle_deg))) > _SIN_MIN else None
+
+    def right_side(self, angle_deg: float = 0.0) -> str | None:
+        """World half-axis ("+x" | "-x" | "+y" | "-y") the right side of the image points toward with the probe
+        at angle_deg: along ref_axis at 0 / 180 deg, otherwise the side of the other axis it leans to (exactly
+        along it at 90 deg). None while the reference image is unlabelled (x_positive is None)."""
+        if self.x_positive is None:
+            return None
+        r = math.radians(angle_deg)
+        if abs(math.sin(r)) <= _SIN_MIN:
+            sign, axis = self.x_sign * (1 if math.cos(r) > 0 else -1), self.ref_axis
+        else:
+            sign = self.x_sign * (-1 if self.flip_y else 1) * (1 if math.sin(r) > 0 else -1)
+            axis = "y" if self.ref_axis == "x" else "x"
+        return ("+" if sign > 0 else "-") + axis
+
+    def orientation_complete(self) -> bool:
+        """Both labels given (the second only counts when a video off the 0 / 180 deg line exists)."""
+        return self.x_positive is not None and (self.perp_labelled or self.perpendicular_video_index() is None)
+
+    def orientation_text(self) -> str | None:
+        """"image-right is +y at 0°, +x at 90°"; None while unlabelled."""
+        if self.x_positive is None:
+            return None
+        r0, r90 = (self.right_side(a).replace("-", "−") for a in (0, 90))
+        if not self.orientation_complete():
+            return f"image-right is {r0} at 0°; the second direction is not labelled"
+        return f"image-right is {r0} at 0°, {r90} at 90°"
+
+    def handedness_text(self) -> str:
+        """What the labels imply once the probe's turning sense (unknown here) is given. With c = +1 for
+        angles increasing counter-clockwise seen from the transducer and s = -1 with flip_y, +y is
+        counter-clockwise from +x (left-handed with +z deeper) iff c s = +1 for ref_axis x, -1 for y."""
+        a, b = ("left", "right") if (self.ref_axis == "x") != self.flip_y else ("right", "left")
+        return (f"(x, y, z) with +z deeper is {a}-handed if the probe angles increase counter-clockwise seen "
+                f"from the transducer looking along +z, {b}-handed if clockwise")
+
+    def set_right_sides(self, right_0: str, right_perp: str | None = None, perp_angle_deg: float = 90.0) -> None:
+        """Set the orientation from two answers: right_0 = where image-right points at 0 deg, right_perp =
+        the side of the other axis it leans to with the probe at perp_angle_deg (any angle off 0 / 180 deg;
+        right_side values). The two answers are independent: with right_perp=None an existing second label
+        keeps its sign (on the other axis); before any label, flip_y is left as it is."""
+        if right_0 not in _DIRECTIONS or (right_perp is not None and right_perp not in _DIRECTIONS):
+            raise ValueError(f"directions must be one of {_DIRECTIONS}, got {right_0!r}, {right_perp!r}")
+        s = math.sin(math.radians(perp_angle_deg))
+        kept = (None if right_perp is not None or self.x_positive is None or not self.perp_labelled
+                else self.right_side(90)[0])
+        if right_perp is not None:
+            if right_perp[1] == right_0[1]:
+                raise ValueError(f"the second direction ({right_perp}) must lie along the other axis than the "
+                                 f"0 deg one ({right_0})")
+            if abs(s) <= _SIN_MIN:
+                raise ValueError(f"a video at {perp_angle_deg:g} deg does not show the other axis")
+        self.ref_axis = right_0[1]
+        self.x_positive = "right" if right_0[0] == "+" else "left"
+        if right_perp is not None:
+            self.flip_y = (right_perp[0] == right_0[0]) != (s > 0)
+            self.perp_labelled = True
+        elif kept is not None:
+            self.flip_y = kept != right_0[0]
 
     def angle_warnings(self) -> list[str]:
         """Geometry problems worth showing: shared angles (mod 180) and a reference far from 0 deg."""
@@ -430,7 +503,7 @@ class Session:
         if ri is not None:
             off = abs((self.videos[ri].angle_deg + 180) % 360 - 180)
             if off > 45:
-                out.append(f"no video near 0° (closest is {self.videos[ri].angle_deg:g}°): the +x label is not meaningful")
+                out.append(f"no video near 0° (closest is {self.videos[ri].angle_deg:g}°): the 0° image-right label is not meaningful")
         return out
 
     # -- frames / slices -------------------------------------------------
@@ -834,6 +907,11 @@ class Session:
         return math.hypot(f, sl)
 
     # -- status ----------------------------------------------------------
+    def _orientation_problems(self) -> list[str]:
+        if self.x_positive is None:
+            return ["image-right direction not labelled"]
+        return [] if self.orientation_complete() else ["second image-right direction not labelled"]
+
     def problems(self) -> list[str]:
         """Human-readable reasons the session is not ready to export (empty when ready).
         Workflow "surface": what blocks a volume (clicks, hidden marks and widths play no part)."""
@@ -853,8 +931,7 @@ class Session:
                         out.append(f"{v.name}: {m} frames without a skin line")
             if self.origin is None:
                 out.append("origin not set")
-            if self.x_positive is None:
-                out.append("+x direction not labelled")
+            out += self._orientation_problems()
             if self.scale.mm_per_px is None:
                 out.append("scale not set (the volume is in mm)")
             try:
@@ -873,8 +950,7 @@ class Session:
                 for a, b in _runs(self.frames_without_position(comp)):
                     out.append((f"frame {a}" if a == b else f"frames {a}–{b}") + f": not seen in {where} "
                                "(values are bridged)")
-        if self.x_positive is None:
-            out.append("+x direction not labelled")
+        out += self._orientation_problems()
         if self.scale.mm_per_px is None:
             out.append("scale not set (mm columns will be omitted)")
         return out
@@ -910,6 +986,8 @@ class Session:
             "stride": self.stride,
             "x_positive": self.x_positive,
             "flip_y": self.flip_y,
+            "ref_axis": self.ref_axis,
+            "perp_labelled": self.perp_labelled,
             "scale": {"p1": list(sc.p1) if sc.p1 else None, "p2": list(sc.p2) if sc.p2 else None,
                       "mm": sc.mm, "video_index": sc.video_index, "frame": sc.frame},
             "stage": self.stage.value,
@@ -1021,6 +1099,8 @@ class Session:
             stride=max(1, opt_int(d.get("stride", 1), "stride") or 1),
             x_positive=d.get("x_positive") if d.get("x_positive") in ("left", "right") else None,
             flip_y=bool(d.get("flip_y", False)),
+            ref_axis=d.get("ref_axis") if d.get("ref_axis") in ("x", "y") else "x",
+            perp_labelled=bool(d.get("perp_labelled", True)),     # absent: saved when flip_y was a checkbox
             scale=ScaleCalibration(
                 p1=point(sd["p1"], "scale p1") if sd.get("p1") else None,
                 p2=point(sd["p2"], "scale p2") if sd.get("p2") else None,

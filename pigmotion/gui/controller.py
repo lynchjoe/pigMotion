@@ -95,6 +95,7 @@ class SessionController(QObject):
         self.flush()
         self.session = Session.from_paths(paths, spacing_deg) if paths else Session()
         self.session.workflow = workflow
+        self.session.perp_labelled = False      # the Orientation page asks; Session.orientation_complete
         self.path = Path(path) if path else autosave_dir() / f"untitled-{_dt.datetime.now():%Y%m%d-%H%M%S}.session.json"
         self._after_reset()
 
@@ -244,13 +245,13 @@ class SessionController(QObject):
             st[Stage.SEGMENT] = (ready and L is not None, n > 0 and len(s.segmented_videos()) == n,
                                  "finish the start/end frames first")
             st[Stage.ORIGIN] = (ready, s.origin is not None, "add videos first")
-            st[Stage.ORIENT] = (ready, s.x_positive is not None, "add videos first")
+            st[Stage.ORIENT] = (ready, s.orientation_complete(), "add videos first")
             st[Stage.SCALE] = (ready, s.scale.mm_per_px is not None, "add videos first")
             st[Stage.VOLUME] = (ready and L is not None, False, "finish the start/end frames first")
             return st
         st[Stage.CLICK] = (ready and L is not None, n > 0 and len(s.complete_videos()) == n,
                            "finish the start/end frames first")
-        st[Stage.ORIENT] = (ready, s.x_positive is not None, "add videos first")
+        st[Stage.ORIENT] = (ready, s.orientation_complete(), "add videos first")
         st[Stage.SCALE] = (ready, s.scale.mm_per_px is not None, "add videos first")
         st[Stage.WIDTH] = (ready and starts, n > 0 and len(s.measured_widths()) == n, "mark every start frame first")
         st[Stage.EXPORT] = (ready and L is not None, False, "finish the start/end frames first")

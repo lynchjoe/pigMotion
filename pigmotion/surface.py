@@ -1,7 +1,8 @@
 """Skin surface from per-angle skin lines, and the two-speed sound-speed volume built from it.
 
 World frame as in fusion.py: the probe rotates about its central depth axis = world z, +z deeper (image
-down); video i has image-right along a_i = fusion.lateral_axes (cos t_i, s sin t_i), s = -1 with flip_y.
+down); video i has image-right along a_i = fusion.lateral_axes (cos t_i, s sin t_i), s = -1 with flip_y
+(components exchanged with ref_axis "y"), times x_sign.
 With origin (ox, oy) px and m = mm_per_px, a skin-line point (px, py) of video i is at
     r = x_sign (px - ox) m   signed lateral position along a_i,    z = (py - oy) m
 so z < 0 is above the origin (toward the transducer): the skin normally has z < 0, the origin is in tissue.
@@ -54,12 +55,14 @@ HOLE_TOL_MM = 1e-6       # rho_min above this = the axis is not covered
 
 CONVENTIONS = {
     "frame": "world frame fixed to the probe's rotation axis; origin = the point picked on the central depth "
-             "axis (origin_px in the images). Seen from the transducer looking along +z, +y is 90 deg "
-             "counter-clockwise from +x, so (x, y, z) is LEFT-handed and (x, y, -z) is right-handed",
+             "axis (origin_px in the images); x and y are the axes named in the Orientation step (right_at_0, "
+             "right_at_90). With ref_axis x and flip_y stating the probe's turning sense: seen from the "
+             "transducer looking along +z, +y is 90 deg counter-clockwise from +x, so (x, y, z) is LEFT-handed "
+             "and (x, y, -z) is right-handed; `handedness` states it for this file's labels",
     "z": "along the probe's central depth axis, +z deeper (image down); z < 0 is toward the transducer",
     "x_y": "video at angle theta has image-right along (cos theta, sin theta) in x-y, (cos theta, -sin theta) "
-           "if flip_y; multiplied by x_sign (-1 if image-left is +x on the reference video). flip_y = the "
-           "probe angles increase clockwise seen from the transducer; the world frame is the same either way",
+           "if flip_y, the two components exchanged if ref_axis is y; multiplied by x_sign (-1 if image-left "
+           "is +ref_axis on the reference video)",
     "azimuth_deg": "videos[].azimuth_deg = atan2(y, x) of that video's +lateral axis; its image-right side is "
                    "at azimuth_deg when x_sign = +1 and at azimuth_deg + 180 when x_sign = -1",
     "array": "ray check only: the array lies on the sphere of radius depth_mm about the origin on the z < 0 "
@@ -345,6 +348,7 @@ class SurfaceResult:
     fps: float = 30.0
     x_sign: int = 1
     flip_y: bool = False
+    ref_axis: str = "x"
     depth_mm: float = float("nan")
     below_mm: float = 0.0
     half_width_mm: float = float("nan")      # the half-width used (entered, or the measured radius)
@@ -475,7 +479,8 @@ def build(session: Session, ks: Iterable[int] | None = None, progress: Callable[
         measured_radius_mm=radius, coverage_reach_mm=reach, coverage_hole_mm=hole, coverage_rim_in_tissue=rim_in,
         max_gap_deg=gap, angles_deg=np.array([v.angle_deg for v in session.videos], float),
         names=[v.name for v in session.videos], mm_per_px=float(m), origin_px=(float(ox), float(oy)), fps=fps,
-        x_sign=session.x_sign, flip_y=bool(session.flip_y), depth_mm=float(vol.depth_mm),
+        x_sign=session.x_sign, flip_y=bool(session.flip_y), ref_axis=session.ref_axis,
+        depth_mm=float(vol.depth_mm),
         below_mm=float(vol.below_mm), half_width_mm=float(half), aperture_mm=vol.aperture_mm,
     )
 
@@ -509,7 +514,7 @@ def save_surface(result: SurfaceResult, session: Session, path: str | Path) -> t
     arrays = {name: getattr(result, name) for name in _ARRAYS}
     arrays.update({name: np.float64(getattr(result, name)) for name in _SCALARS})
     arrays.update(names=np.array(result.names, dtype=str), origin_px=np.array(result.origin_px, float),
-                  x_sign=np.int64(result.x_sign), flip_y=np.bool_(result.flip_y),
+                  x_sign=np.int64(result.x_sign), flip_y=np.bool_(result.flip_y), ref_axis=np.str_(result.ref_axis),
                   aperture_mm=np.float64(np.nan if result.aperture_mm is None else result.aperture_mm),
                   format_version=np.int64(FORMAT_VERSION))
     _atomic_np(npz, lambda f: np.savez_compressed(f, **arrays))
@@ -522,7 +527,11 @@ def save_surface(result: SurfaceResult, session: Session, path: str | Path) -> t
         "usage": "pigmotion.surface.volume(npz_path, k) -> float32 (nx, ny, nz) sound speed in m/s at step k; "
                  "load_surface(npz_path) for the height maps and axes",
         "conventions": {**CONVENTIONS, "x_positive": session.x_positive, "x_sign": session.x_sign,
-                        "flip_y": session.flip_y, "reference_video": session.reference_video_index()},
+                        "flip_y": session.flip_y, "ref_axis": session.ref_axis,
+                        "right_at_0": session.right_side(0),
+                        "right_at_90": session.right_side(90) if session.orientation_complete() else None,
+                        "handedness": session.handedness_text(),
+                        "reference_video": session.reference_video_index()},
         "arrays": {
             "frames": "(T,) synced slice index k", "t_s": "(T,) s", "height_mm": "(T, nx, ny) float32",
             "measured": "(T, nx, ny) bool", "x_mm": "(nx,)", "y_mm": "(ny,)", "z_mm": "(nz,)",
@@ -574,7 +583,9 @@ def load_surface(npz_path: str | Path) -> SurfaceResult:
         return SurfaceResult(
             **{name: f[name] for name in _ARRAYS}, **{name: float(f[name]) for name in _SCALARS},
             names=[str(n) for n in f["names"]], origin_px=tuple(float(c) for c in f["origin_px"]),
-            x_sign=int(f["x_sign"]), flip_y=bool(f["flip_y"]), aperture_mm=None if math.isnan(ap) else ap,
+            x_sign=int(f["x_sign"]), flip_y=bool(f["flip_y"]),
+            ref_axis=str(f["ref_axis"]) if "ref_axis" in f else "x",     # absent before the 0 deg axis choice
+            aperture_mm=None if math.isnan(ap) else ap,
         )
 
 

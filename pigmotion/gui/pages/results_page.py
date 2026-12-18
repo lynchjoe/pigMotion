@@ -38,7 +38,7 @@ class ResultModel(QAbstractTableModel):
         super().__init__()
         self.r: FusionResult | None = None
         self.cols: list[str] = []
-        self.provisional = False     # +x not labelled: x/y signs are provisional (C7)
+        self.provisional = False     # orientation not labelled: x/y are provisional (C7)
 
     def set_result(self, r: FusionResult | None, provisional: bool = False) -> None:
         self.beginResetModel()
@@ -60,7 +60,7 @@ class ResultModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return HEADER[c] + ("*" if self.provisional and c[0] in "xy" else "")
         if role == Qt.ToolTipRole and self.provisional and c[0] in "xy":
-            return "Sign provisional until +x is labelled on the Orientation step"
+            return "Provisional until the image-right directions are labelled on the Orientation step"
         if role == Qt.ToolTipRole and c == "n_views":
             return "Fused videos with the feature visible (clicked or interpolated); 0 = bridged by smoothing"
         return None
@@ -91,6 +91,10 @@ class ResultModel(QAbstractTableModel):
         nd = 3 if name.endswith("_mm") or name == "t_s" else 2
         txt = f"{v:.{nd}f}"
         return txt[1:] if txt.startswith("-") and float(txt) == 0 else txt   # no "-0.00"
+
+
+def _cap(text: str | None) -> str | None:
+    return text[0].upper() + text[1:] if text else text
 
 
 def _ranges(ks: list[int], most: int = 4) -> str:
@@ -324,8 +328,7 @@ class ResultsPage(Page):
             out.append(("start/end frames incomplete", Stage.START))
         elif not s.complete_videos():
             out.append(("no video has every required frame labelled", Stage.CLICK))
-        if s.x_positive is None:
-            out.append(("+x direction not labelled", Stage.ORIENT))
+        out += [(m, Stage.ORIENT) for m in s._orientation_problems()]
         return out
 
     def _a(self, stage: Stage, text: str) -> str:
@@ -334,7 +337,7 @@ class ResultsPage(Page):
     def refresh(self, tag: str) -> None:
         s = self.s
         t = theme.tokens()
-        prov = s.x_positive is None
+        prov = not s.orientation_complete()
         if tag != "theme":                  # a colour change leaves the numbers alone
             try:
                 self.result = fuse_session(s) if s.common_length() else None
@@ -343,7 +346,7 @@ class ResultsPage(Page):
             self.model.set_result(self.result, provisional=prov)
             self.table.resizeColumnsToContents()
         r = self.result
-        self.banner.setText(f"<b>x/y sign provisional</b> — {self._a(Stage.ORIENT, 'label +x on Orientation')} "
+        self.banner.setText(f"<b>x/y sign provisional</b> — {self._a(Stage.ORIENT, 'label the image-right directions on Orientation')} "
                             "before trusting x and y (marked *)." if prov else "")
         self.banner.setVisible(prov)
         mm = r is not None and r.xyz_mm is not None
@@ -365,7 +368,7 @@ class ResultsPage(Page):
                 w.set_data(a, b, unit, cur, message="" if ok else "undetermined", dashed=r.bridged)
             if tag != "theme":
                 self.view3d.set_data(xyz, r.bridged, np.isfinite(r.u_px), [v.angle_deg for v in s.videos],
-                                     s.flip_y, unit, r.fps)
+                                     s.flip_y, unit, r.fps, s.ref_axis)
             self.sigma_lbl.setText(f"pick noise σ {r.sigma_px:.2f} px" + ("" if r.sigma_measured else " (default)"))
             self.sigma_lbl.setToolTip("Used for the out-of-plane weights μᵢ = (σ / hᵢ)²: measured from the fit's "
                                       "lateral residuals when there are enough, else the default")
@@ -420,7 +423,7 @@ class ResultsPage(Page):
             (not gaps if comp else None, f"{len(gaps)} frame{'s' if len(gaps) != 1 else ''} not seen in any "
              f"{'video' if len(comp) == len(s.videos) else 'fully labelled video'} ({_ranges(gaps)}) — values are bridged"
              if gaps else "Every frame seen by at least one video", warn_c, Stage.CLICK),
-            (s.x_positive is not None, f"+x = image {s.x_positive}" if s.x_positive else "+x not labelled",
+            (s.orientation_complete(), _cap(s.orientation_text()) or "Image-right direction not labelled",
              bad_c, Stage.ORIENT),
             (s.scale.mm_per_px is not None,
              f"Scale {s.scale.mm_per_px:.4f} mm/px" if s.scale.mm_per_px else "No scale: px columns only",

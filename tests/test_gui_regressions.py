@@ -21,7 +21,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 from pigmotion.gui import theme  # noqa: E402
 from pigmotion.gui.timeline import StackRow, TrackStack  # noqa: E402
-from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, mark_ends, mark_starts, pump, settle,  # noqa: E402
+from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, label_orientation, mark_ends, mark_starts, pump, settle,  # noqa: E402
                                        wait_until)
 from pigmotion.session import Session, Stage  # noqa: E402
 
@@ -304,7 +304,7 @@ def test_B12_stride_box_ignores_wheel_and_returns_focus(win, tmp_path):
 def test_B13_export_caveats(win, tmp_path, answers):
     s, cp = _to_click(win, tmp_path)
     click_videos(win, [0])
-    win.pages[Stage.ORIENT].set_side("right")
+    label_orientation(win)
     win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     cav = rp.export_caveats()
@@ -415,8 +415,8 @@ def test_C7_C8_results_before_orientation_and_single_video_rms(win, tmp_path):
     assert [m.headerData(c, Qt.Horizontal) for c in range(5)] == ["frame", "t (s)", "x (px)*", "y (px)*", "z (px)"]
     assert rp.res_table.item(0, 2).text() == dep
     assert rp.res_lbl.text().startswith("Overall lateral")
-    assert not rp.export_btn.isEnabled() and "+x direction not labelled" in rp.block_lbl.text()
-    win.pages[Stage.ORIENT].set_side("right")
+    assert not rp.export_btn.isEnabled() and "image-right direction not labelled" in rp.block_lbl.text()
+    label_orientation(win)
     win.goto(Stage.EXPORT)
     assert not rp.banner.isVisible() and m.headerData(2, Qt.Horizontal) == "x (px)"
     assert rp.export_btn.isEnabled()

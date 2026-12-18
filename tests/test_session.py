@@ -154,7 +154,7 @@ def test_progress_and_invalidation():
 def test_problems():
     s = make(1, (10,))
     p = s.problems()
-    assert any("start" in x for x in p) and any("+x" in x for x in p)
+    assert any("start" in x for x in p) and any("image-right" in x for x in p)
     s.set_start(0, 0)
     s.x_positive = "right"
     s.scale.p1, s.scale.p2, s.scale.mm = (0, 0), (3, 4), 10

@@ -771,7 +771,7 @@ def test_volume_settings_build_and_views(win, tmp_path):
     rows = {text: ok for ok, text, _kind, _href in vp.checklist()}
     assert rows[f"Synced slice: L = {L} frames"] is True
     assert rows["Skin line on every frame of 3 videos (0 hand-edited)"] is True
-    assert rows["Origin at column 722.0, row 600.0 px"] and rows["+x = image right"]
+    assert rows["Origin at column 722.0, row 600.0 px"] and rows["Image-right is +x at 0°, +y at 90°"]
     assert rows["Skin lines every ≤ 60° in azimuth"] is True                       # A4: always shown
     assert any(t.startswith("Ray check off") and ok is None for t, ok in rows.items())
     # settings round-trip into the session and the next build

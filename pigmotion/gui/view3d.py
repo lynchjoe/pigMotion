@@ -47,6 +47,7 @@ class Trajectory3D(QWidget):
         self.seen = np.zeros((0, 0), bool)      # (V, L) videos with the feature at k
         self.angles: list[float] = []
         self.flip_y = False
+        self.ref_axis = "x"
         self.unit = "px"
         self.frame = 0
         self.show_planes = False
@@ -59,12 +60,12 @@ class Trajectory3D(QWidget):
         return QSize(420, 320)
 
     # -- data / state ------------------------------------------------------------------------
-    def set_data(self, xyz, bridged=None, seen=None, angles=(), flip_y=False, unit="px") -> None:
+    def set_data(self, xyz, bridged=None, seen=None, angles=(), flip_y=False, unit="px", ref_axis="x") -> None:
         xyz = np.asarray(xyz, float).reshape(-1, 3)
         self.xyz = xyz
         self.bridged = np.zeros(len(xyz), bool) if bridged is None else np.asarray(bridged, bool)
         self.seen = np.zeros((0, len(xyz)), bool) if seen is None else np.asarray(seen, bool)
-        self.angles, self.flip_y, self.unit = list(angles), flip_y, unit
+        self.angles, self.flip_y, self.unit, self.ref_axis = list(angles), flip_y, unit, ref_axis
         self.frame = min(self.frame, max(len(xyz) - 1, 0))
         self._cache = None
         self.update()
@@ -253,6 +254,8 @@ class Trajectory3D(QWidget):
         for i, a in enumerate(self.angles):
             r = math.radians(a)
             ax = np.array([math.cos(r), (-1 if self.flip_y else 1) * math.sin(r), 0.0])
+            if self.ref_axis == "y":
+                ax[:2] = ax[1::-1].copy()
             quad = [S(R * ax + [0, 0, lo[2]]), S(-R * ax + [0, 0, lo[2]]), S(-R * ax + [0, 0, hi[2]]),
                     S(R * ax + [0, 0, hi[2]])]
             on = self.seen.shape[0] > i and 0 <= self.frame < self.seen.shape[1] and self.seen[i, self.frame]
@@ -316,9 +319,10 @@ class Trajectory3DPanel(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
 
-    def set_data(self, xyz, bridged=None, seen=None, angles=(), flip_y=False, unit="px", fps=30.0) -> None:
+    def set_data(self, xyz, bridged=None, seen=None, angles=(), flip_y=False, unit="px", fps=30.0,
+                 ref_axis="x") -> None:
         self.fps = fps or 30.0
-        self.view.set_data(xyz, bridged, seen, angles, flip_y, unit)
+        self.view.set_data(xyz, bridged, seen, angles, flip_y, unit, ref_axis)
         self.slider.blockSignals(True)
         self.slider.setRange(0, max(len(self.view.xyz) - 1, 0))
         self.slider.setValue(self.view.frame)

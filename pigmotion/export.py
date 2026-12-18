@@ -17,8 +17,11 @@ __all__ = ["csv_columns", "write_csv", "write_metadata_json", "export"]
 
 CONVENTIONS = {
     "origin": "displacement from the feature position at synced frame k=0",
-    "lateral_axis": "(cos theta, sin theta) in world x-y; (cos theta, -sin theta) if flip_y",
-    "u": "x_sign * (image-x - image-x at k=0); x_sign=+1 if image-right is +x on the reference video",
+    "lateral_axis": "(cos theta, sin theta) in world x-y; (cos theta, -sin theta) if flip_y; the two components "
+                    "exchanged if ref_axis is y (the 0 deg image lies along y)",
+    "u": "x_sign * (image-x - image-x at k=0); x_sign=+1 if image-right is +ref_axis on the reference video",
+    "right_at": "right_at_0 / right_at_90: world direction the right side of the image points along with the "
+                "probe at 0 / 90 deg, as labelled in the Orientation step; x and y are the axes named there",
     "z": "+z is deeper (image down)",
     "frame": "synced slice index k; video frame = start + k",
     "nan": "empty x/y/z cell = no fused video at all",
@@ -88,7 +91,10 @@ def write_metadata_json(session: Session, result: FusionResult, path: str | Path
             for i, v in enumerate(session.videos)
         ],
         "conventions": {**CONVENTIONS, "x_positive": session.x_positive, "x_sign": session.x_sign,
-                        "flip_y": session.flip_y,
+                        "flip_y": session.flip_y, "ref_axis": session.ref_axis,
+                        "right_at_0": session.right_side(0),
+                        "right_at_90": session.right_side(90) if session.orientation_complete() else None,
+                        "handedness": session.handedness_text(),
                         "reference_video": session.reference_video_index()},
         "scale": {**sd["scale"], "px_distance": session.scale.px_distance,
                   "mm_per_px": session.scale.mm_per_px},

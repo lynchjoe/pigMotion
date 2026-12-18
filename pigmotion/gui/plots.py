@@ -297,22 +297,27 @@ class PathPlot(_Plot):
 
 
 class Compass(QWidget):
-    """World x-y plane seen from the transducer (looking along +z): each video's lateral axis as a line
-    through the origin."""
+    """World x-y plane (+x right, +y up): each video's image plane as a line through the origin, with a dot
+    at its image-right end."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.angles: list[float] = []
         self.flip_y = False
+        self.ref_axis = "x"
+        self.x_sign = 1
         self.ref: int | None = None
+        self.second: int | None = None      # the video the second orientation question is about
         self.setMinimumSize(200, 200)
         theme.manager().changed.connect(self.update)
 
     def sizeHint(self):
         return QSize(260, 260)
 
-    def set_data(self, angles: list[float], flip_y: bool, ref: int | None) -> None:
+    def set_data(self, angles: list[float], flip_y: bool, ref: int | None, ref_axis: str = "x", x_sign: int = 1,
+                 second: int | None = None) -> None:
         self.angles, self.flip_y, self.ref = angles, flip_y, ref
+        self.ref_axis, self.x_sign, self.second = ref_axis, x_sign, second
         self.update()
 
     def paintEvent(self, e) -> None:
@@ -322,7 +327,7 @@ class Compass(QWidget):
         c = QPointF(self.width() / 2, self.height() / 2)
         R = min(self.width(), self.height()) / 2 - 36
         # label at most every ~14 deg so many videos don't pile up (reference always labelled)
-        order = sorted(range(len(self.angles)), key=lambda j: (j != self.ref, self.angles[j] % 360))
+        order = sorted(range(len(self.angles)), key=lambda j: (j != self.ref, j != self.second, self.angles[j] % 360))
         shown: list[float] = []
         labelled = set()
         for j in order:
@@ -336,10 +341,12 @@ class Compass(QWidget):
         p.setFont(theme.ui_font(10))
         for j, a in enumerate(self.angles):
             r = math.radians(a)
-            dx, dy = math.cos(r), (-1 if self.flip_y else 1) * math.sin(r)
-            tip = QPointF(c.x() + dx * R, c.y() - dy * R)        # screen y up = +y
+            dx, dy = self.x_sign * math.cos(r), self.x_sign * (-1 if self.flip_y else 1) * math.sin(r)
+            if self.ref_axis == "y":
+                dx, dy = dy, dx
+            tip = QPointF(c.x() + dx * R, c.y() - dy * R)        # screen y up = +y; tip = image-right end
             tail = QPointF(c.x() - dx * R, c.y() + dy * R)
-            is_ref = j == self.ref
+            is_ref = j in (self.ref, self.second)
             p.setPen(QPen(theme.color("accent") if is_ref else QColor(t["axis"]), 2.4 if is_ref else 1.3))
             p.drawLine(tail, tip)
             p.setBrush(theme.color("accent") if is_ref else QColor(t["axis"]))

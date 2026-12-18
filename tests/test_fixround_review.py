@@ -12,7 +12,7 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from pigmotion.gui.walkthrough import mark_starts, pump, settle, wait_until
+from pigmotion.gui.walkthrough import label_orientation, mark_starts, pump, settle, wait_until
 from pigmotion.session import Stage
 
 VIDEOS = sorted(str(p) for p in (Path(__file__).resolve().parents[1] / "angular_videos").glob("*.mp4"))
@@ -126,7 +126,7 @@ def test_B13_export_button_asks_and_cancel_writes_nothing(win, tmp_path, answers
     for k in s.required_indices():                   # only video 0 complete
         s.set_click(0, k, 600.0 + k / 10, 400.0)
     win.ctrl.commit("clicks")
-    win.pages[Stage.ORIENT].set_side("right")
+    label_orientation(win)
     win.goto(Stage.EXPORT)
     rp = win.pages[Stage.EXPORT]
     asked = []

@@ -224,7 +224,7 @@ class ImportPage(Page):
         self.r_file.setEnabled(bool(s.videos) and all(parse_leading_number(v.path) is not None for v in s.videos))
         ri = s.reference_video_index()
         if ri is not None:
-            self.ref_lbl.set_text(f"Reference (closest to 0°, +x labelled on it): {s.videos[ri].name}",
+            self.ref_lbl.set_text(f"Reference (closest to 0°, labelled first on Orientation): {s.videos[ri].name}",
                                   s.videos[ri].path)
         self.ref_lbl.setVisible(ri is not None)
         warns = s.angle_warnings()

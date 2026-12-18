@@ -1,6 +1,7 @@
 """Fuse per-video 2D feature tracks into one 3D displacement trajectory: a smoothed whole-breath fit.
 
-Per video i with lateral axis a_i = (cos t_i, s sin t_i) (s = -1 if flip_y) and in-plane normal
+Per video i with lateral axis a_i = (cos t_i, s sin t_i) (s = -1 if flip_y; the two components exchanged
+with ref_axis = "y", i.e. the 0 deg image lies along world y) and in-plane normal
 n_i = a_i rotated by +90 deg; V_k = videos whose resolved state at k is a position:
     u_ik = x_sign * (px_i(k) - px_i(0))   lateral displacement, image-right
     w_ik = py_i(k) - py_i(0)              depth, +down = world +z
@@ -77,10 +78,14 @@ def interpolate_track(clicks: Mapping[int, tuple[float, float]], length: int) ->
     return out
 
 
-def lateral_axes(angles_deg, flip_y: bool = False) -> np.ndarray:
-    """(V, 2) unit lateral axes in world x-y."""
+def lateral_axes(angles_deg, flip_y: bool = False, ref_axis: str = "x") -> np.ndarray:
+    """(V, 2) unit lateral axes in world x-y: (cos t, s sin t), s = -1 with flip_y; ref_axis "y" (the 0 deg
+    image lies along world y) exchanges the two components."""
+    if ref_axis not in ("x", "y"):
+        raise ValueError(f"ref_axis must be 'x' or 'y', got {ref_axis!r}")
     t = np.radians(np.asarray(angles_deg, float))
-    return np.stack([np.cos(t), (-1 if flip_y else 1) * np.sin(t)], axis=-1)
+    a = np.stack([np.cos(t), (-1 if flip_y else 1) * np.sin(t)], axis=-1)
+    return a[..., ::-1] if ref_axis == "y" else a
 
 
 def displacements(tracks: np.ndarray, x_sign: int = 1) -> tuple[np.ndarray, np.ndarray]:
@@ -122,6 +127,7 @@ class FusionResult:
     flip_y: bool = False
     names: list[str] = field(default_factory=list)
     method: str = METHOD
+    ref_axis: str = "x"
     pull_iterations: int = 0           # active-set rounds of the final fit
 
     @property
@@ -298,6 +304,7 @@ def fuse(
     *,
     x_sign: int = 1,
     flip_y: bool = False,
+    ref_axis: str = "x",
     fps: float = 30.0,
     mm_per_px: float | None = None,
     names: list[str] | None = None,
@@ -321,7 +328,7 @@ def fuse(
     u = np.where(m, u, np.nan)
     w = np.where(m, w, np.nan)
     u0, w0 = np.where(m, u, 0.0), np.where(m, w, 0.0)
-    A = lateral_axes(angles, flip_y)
+    A = lateral_axes(angles, flip_y, ref_axis)
     Nn = np.stack([-A[:, 1], A[:, 0]], axis=-1)
     h = np.broadcast_to(np.asarray(DEFAULT_H_PX if half_extent_px is None else half_extent_px, float), (V,)).copy()
     lam = smoothing * fps ** 4
@@ -376,7 +383,7 @@ def fuse(
         n_views=nv, bridged=(nv == 0) & used.any() & ((k < L - 1) | (not closed)), mu=mu, half_extent_px=h,
         sigma_px=sigma, sigma_measured=measured, smoothing=float(smoothing),
         closed=closed, closure_gap_px=gap, last_offset_px=last,
-        x_sign=x_sign, flip_y=flip_y, names=list(names or []), pull_iterations=iters,
+        x_sign=x_sign, flip_y=flip_y, names=list(names or []), pull_iterations=iters, ref_axis=ref_axis,
     )
 
 
@@ -407,7 +414,7 @@ def fuse_session(session: Session, include_incomplete: bool = False, **fit) -> F
     return fuse(
         session_tracks(session, include_incomplete),
         [v.angle_deg for v in session.videos],
-        x_sign=session.x_sign, flip_y=session.flip_y,
+        x_sign=session.x_sign, flip_y=session.flip_y, ref_axis=session.ref_axis,
         fps=float(np.median(fps_list)) if fps_list else 30.0,
         mm_per_px=session.scale.mm_per_px,
         names=[v.name for v in session.videos],

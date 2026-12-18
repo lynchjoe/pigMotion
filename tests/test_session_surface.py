@@ -167,7 +167,7 @@ def test_problems_surface():
     s = make(fcs=(3, 4))
     p = s.problems()
     assert "000_v.mp4: 3 frames without a skin line" in p and "020_v.mp4: 3 frames without a skin line" in p
-    assert "origin not set" in p and "+x direction not labelled" in p
+    assert "origin not set" in p and "image-right direction not labelled" in p
     assert any(q.startswith("scale not set") for q in p)
     assert not any("unlabelled" in q or "not seen" in q for q in p)           # clicks play no part
     for i in range(2):

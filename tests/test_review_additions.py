@@ -246,7 +246,7 @@ def test_angle_warnings():
     assert len(w) == 1 and "a and b share the same axis (10° mod 180°)" in w[0]
     s.videos[0].angle_deg, s.videos[1].angle_deg = 60, 120
     w = s.angle_warnings()
-    assert w == ["no video near 0° (closest is 60°): the +x label is not meaningful"]
+    assert w == ["no video near 0° (closest is 60°): the 0° image-right label is not meaningful"]
 
 
 @pytest.mark.parametrize("d", [

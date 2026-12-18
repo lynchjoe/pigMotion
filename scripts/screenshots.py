@@ -23,7 +23,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from pigmotion.gui import theme  # noqa: E402
 from pigmotion.gui.app import create_app  # noqa: E402
 from pigmotion.gui.walkthrough import (DEMO_STARTS, click_videos, detect_skin, edit_skin_line,  # noqa: E402
-                                       export_csv, export_surface, mark_ends, mark_starts, measure_widths, pump,
+                                       export_csv, export_surface, label_orientation, mark_ends, mark_starts, measure_widths, pump,
                                        settle, setup_surface, wait_built, wait_until)
 from pigmotion.session import Stage  # noqa: E402
 
@@ -119,7 +119,7 @@ def motion_shots(win, shot, tmp: Path, paths: list[str]) -> None:
     win.goto(Stage.ORIENT)
     op = win.pages[Stage.ORIENT]
     shot("05a_orient_unset", op.canvas)
-    op.set_side("right")
+    label_orientation(win)
     shot("05b_orient_set", op.canvas)
 
     # -- scale ------------------------------------------------------------------
@@ -197,7 +197,7 @@ def motion_shots(win, shot, tmp: Path, paths: list[str]) -> None:
     click_videos(win, [0, 1, 2, 3], seed=5)
     shot("09c_18_click", win.pages[Stage.CLICK].canvas)
     win.goto(Stage.ORIENT)
-    win.pages[Stage.ORIENT].set_side("left")
+    label_orientation(win, "-x", "-y")
     win.pages[Stage.ORIENT]._flip(True)
     shot("09d_18_orient_flipped", win.pages[Stage.ORIENT].canvas)
 

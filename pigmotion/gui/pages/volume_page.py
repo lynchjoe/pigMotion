@@ -643,7 +643,7 @@ class VolumePage(Page):
         for msg in self.s.problems():
             st = (Stage.IMPORT if msg == "no videos" else Stage.START if "no start frame" in msg else
                   Stage.END if "no end frame" in msg else Stage.SEGMENT if "skin line" in msg else
-                  Stage.ORIGIN if msg.startswith("origin") else Stage.ORIENT if "+x" in msg else
+                  Stage.ORIGIN if msg.startswith("origin") else Stage.ORIENT if "image-right" in msg else
                   Stage.SCALE if msg.startswith("scale") else None)
             out.append((msg, st))
         if self.too_big:
@@ -729,7 +729,8 @@ class VolumePage(Page):
         o = s.origin
         rows.append((o is not None, f"Origin at column {o[0]:.1f}, row {o[1]:.1f} px" if o else "Origin not set",
                      "bad", st(Stage.ORIGIN)))
-        rows.append((s.x_positive is not None, f"+x = image {s.x_positive}" if s.x_positive else "+x not labelled",
+        ot = s.orientation_text()
+        rows.append((s.orientation_complete(), ot[0].upper() + ot[1:] if ot else "Image-right direction not labelled",
                      "bad", st(Stage.ORIENT)))
         m = s.scale.mm_per_px
         rows.append((m is not None, f"Scale {m:.4f} mm/px" if m else "No scale: the volume is in mm", "bad",
