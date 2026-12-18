@@ -97,7 +97,7 @@ def test_one_view_open_fit_is_minimum_norm(L):
     a = np.array([np.cos(np.radians(35.0)), np.sin(np.radians(35.0))])
     n = np.array([-a[1], a[0]])
     p = r.xyz_px[:, :2]
-    assert np.abs(p @ n).max() < 1e-6
+    assert np.abs(p @ n).max() < 1e-9
     u = (tr[0, :, 0] - tr[0, 0, 0])[: L // 2]
     R = np.sqrt(1e-3 * FPS ** 4) * stencils(L, False)[:, 1:]
     D = np.eye(L)[1:L // 2, 1:]
@@ -121,3 +121,11 @@ def test_long_recording_is_fast_and_exact_where_seen():
     truth = np.column_stack([20 * (1 - np.cos(ph)), 8 * np.sin(ph), 30 * (1 - np.cos(ph))])
     np.testing.assert_allclose(r.xyz_px, truth, atol=0.05)
     assert not r.bridged.any() and r.closed and np.linalg.norm(r.closure_gap_px) < 0.05
+    one = tr[:1].copy()                                  # first video only, first half labelled: singular open fits
+    one[0, L // 2:] = np.nan
+    t0 = time.perf_counter()
+    r = fuse(one, ang[:1], fps=FPS)
+    dt = time.perf_counter() - t0
+    assert dt < 1.0, f"one-video fuse took {dt:.2f} s at L = {L}"
+    assert np.abs(r.xyz_px[:, 1]).max() < 1e-9           # video at 0 deg: nothing along y
+    np.testing.assert_allclose(r.xyz_px[: L // 2 - 5, 0], truth[: L // 2 - 5, 0], atol=0.05)

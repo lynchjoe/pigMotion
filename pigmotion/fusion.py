@@ -31,8 +31,8 @@ Frames with no view are bridged by the smoothness term (cubic through gaps, line
 flagged in `bridged`. Both systems are banded (each frame couples to its two neighbours either side; the
 closed fit adds the seam entries) and solved by sparse LU, so the cost grows with L, not L^3. lam = 0
 decouples the frames (per-frame pseudo-inverse). An open fit whose views leave a direction v unseen is singular
-along p_k = k v and gets the minimum-norm solution (_solve); its bordered system has a dense column, so that
-one case costs ~L^2 (0.1 s at L = 2000). Pixels are assumed square, so one mm_per_px applies to x, y and z.
+along p_k = k v; its minimum-norm solution has nothing along v and is the 1D fit along the seen direction
+(_solve_xy). Pixels are assumed square, so one mm_per_px applies to x, y and z.
 """
 from __future__ import annotations
 
@@ -202,22 +202,13 @@ def _smoother(L: int, lam: float, closed: bool = True) -> sp.csc_matrix:
     return (lam * (R.T @ R)).tocsc()
 
 
-def _solve(M, b: np.ndarray, null: np.ndarray | None = None) -> np.ndarray:
-    """M x = b for sparse symmetric M, by sparse LU. null: (n, r) orthonormal basis of M's null space when the
-    caller established that M is singular; then x is the minimum-norm least-squares solution, from the
-    bordered system [[M, Z], [Z^T, 0]] [x; t] = [b; 0]. Never raises: dense lstsq if the factorisation fails."""
-    n = M.shape[0]
-    if n == 0:
+def _solve(M, b: np.ndarray) -> np.ndarray:
+    """M x = b for sparse symmetric M the caller established is regular, by sparse LU. Never raises: dense
+    minimum-norm lstsq if the factorisation fails."""
+    if M.shape[0] == 0:
         return np.zeros(0)
-    K, rhs = M, b
-    if null is not None and null.shape[1]:
-        if not b.any():
-            return np.zeros(n)
-        Z = sp.csc_matrix(null * (abs(M.diagonal()).mean() or 1.0))   # on M's scale
-        K = sp.bmat([[M, Z], [Z.T, None]], format="csc")
-        rhs = np.concatenate([b, np.zeros(Z.shape[1])])
     try:
-        x = spl.splu(sp.csc_matrix(K)).solve(rhs)[:n]
+        x = spl.splu(sp.csc_matrix(M)).solve(b)
         if np.all(np.isfinite(x)):
             return x
     except RuntimeError:                     # "Factor is exactly singular"
@@ -244,17 +235,20 @@ def _solve_xy(u0, m, A, Nn, wn, tn, S, closed: bool) -> np.ndarray:
         return p
     # p_0 fixed: the cyclic smoother's null space (constants) is gone, so M is regular. Open: the null space
     # is p_k = k v; M is singular iff every data block annihilates the same v (summed blocks singular).
-    # A direction seen 1e-10 times weaker than the other counts as unseen (views ~1e-3 deg apart).
-    null = None
     if not closed:
         ev, vec = np.linalg.eigh(B.sum(axis=0))
-        sing = ev <= (1e-10 * ev[1] if ev[1] > 0 else np.inf)
-        if sing.any():
-            k = np.arange(1.0, n + 1)
-            null = np.kron(k[:, None] / np.linalg.norm(k), vec[:, sing])     # rows (frame, axis) like M
+        if ev[1] <= 0:                       # no data at all: rhs = 0, minimum norm is p = 0
+            return p
+        if ev[0] <= 1e-10 * ev[1]:
+            # every block is beta_k w w^T (v unseen; 1e-10 weaker counts as unseen, views ~1e-3 deg apart) and
+            # S acts per axis, so the system splits: along w a regular 1D fit, along v S q = 0 -> q = 0
+            w = vec[:, 1]
+            q = _solve(sp.diags(np.einsum("kab,a,b->k", B, w, w)) + S, rhs @ w)
+            p[1:n + 1] = q[:, None] * w
+            return p
     # unknowns interleaved (x_1, y_1, x_2, ...): 2x2 data blocks on the diagonal + S on each axis
     M = sp.bsr_matrix((B, np.arange(n), np.arange(n + 1)), shape=(2 * n, 2 * n)) + sp.kron(S, sp.identity(2))
-    p[1:n + 1] = _solve(M, rhs.reshape(-1), null).reshape(n, 2)
+    p[1:n + 1] = _solve(M, rhs.reshape(-1)).reshape(n, 2)
     return p
 
 
